@@ -22,7 +22,7 @@
 //!   address replaced by ours; instances naming one we have not built are
 //!   left out (counted).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -88,6 +88,14 @@ struct State {
     /// Per host view heap (by address): its block of slots (the table, then
     /// the scenes) and the scene version written there.
     heaps: HashMap<usize, (u32, u64)>,
+    /// The native traces' counters (`victory_shader::emit::Shader::native_count`):
+    /// the card's buffer, and the one each top-level build copies them to
+    /// for us to read (mapped).
+    counters: Option<(ID3D12Resource, ID3D12Resource, usize)>,
+    /// Every title address a top-level structure was built at, and how many
+    /// times a listed scene gave its place to another.
+    titles: HashSet<u64>,
+    replaced: u64,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the map is behind the mutex.
@@ -119,6 +127,7 @@ fn scene_window() -> u64 {
 /// The top-level structure of ours for the title's `title` is one shaders can
 /// find: listed (or its entry brought up to date), and the table written.
 fn note_scene(state: &mut State, device: &ID3D12Device, title: u64) {
+    state.titles.insert(title);
     let Some(native) = state.structures.get(&title) else { return };
     let (gpu, buffer) = (native.gpu, native.buffer.clone());
     if state.scenes.iter().any(|s| s.title == title && s.gpu == gpu) {
@@ -134,6 +143,7 @@ fn note_scene(state: &mut State, device: &ID3D12Device, title: u64) {
         let at = state.next_scene % most;
         state.next_scene += 1;
         state.scenes[at] = scene;
+        state.replaced += 1;
     }
     state.scene_version += 1;
     if state.table.is_none() {
@@ -182,7 +192,7 @@ fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, usize)> {
 /// `heap` where their lookup table is, the scenes in the slots after it,
 /// written again if the scenes changed since. None without native builds or
 /// slots.
-pub(crate) fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
+fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
     if !on() {
         return None;
     }
@@ -191,16 +201,29 @@ pub(crate) fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32>
     let key = std::ptr::from_ref(heap) as usize;
     let (base, written) = match state.heaps.get(&key) {
         Some(&run) => run,
-        // Held for the heap's life, as the memory copies' slots are.
-        None => (heap.dynamic(1 + victory_shader::emit::NATIVE_SCENES)?, u64::MAX),
+        // Held for the heap's life, as the memory copies' slots are: the
+        // table, the scenes, the counters.
+        None => match heap.dynamic(2 + victory_shader::emit::NATIVE_SCENES) {
+            Some(base) => (base, u64::MAX),
+            None => {
+                ASKED[2].fetch_add(1, Relaxed);
+                return None;
+            }
+        },
     };
     if written != state.scene_version {
+        let device = crate::host::host()?.device.clone();
         if state.table.is_none() {
-            let device = crate::host::host()?.device.clone();
             state.table = table(&device);
+        }
+        if state.counters.is_none() {
+            state.counters = counters(&device);
         }
         let (table, _) = state.table.as_ref()?;
         heap.raw_srv_at(base, table, TABLE_BYTES);
+        if let Some((counters, _, _)) = &state.counters {
+            heap.raw_uav_at(base + 1 + victory_shader::emit::NATIVE_SCENES, counters, 0, 256);
+        }
         for i in 0..victory_shader::emit::NATIVE_SCENES {
             match state.scenes.get(i as usize) {
                 Some(s) => heap.scene_at(base + 1 + i, Some(&s.buffer), s.gpu),
@@ -213,6 +236,90 @@ pub(crate) fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32>
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// The user-data word of a program that finds native scenes
+/// (`USER_NATIVE_SCENES`) for a dispatch with view heap `heap`: see
+/// [`heap_base`]; u32::MAX for none.
+pub(crate) fn scenes_word(heap: Option<&crate::descriptor::host::HostHeap>) -> u32 {
+    ASKED[0].fetch_add(1, Relaxed);
+    let Some(heap) = heap else {
+        ASKED[1].fetch_add(1, Relaxed);
+        return u32::MAX;
+    };
+    match heap_base(heap) {
+        Some(base) => {
+            ASKED[3].fetch_add(1, Relaxed);
+            base
+        }
+        None => u32::MAX,
+    }
+}
+
+/// Since the start: the native scenes' word asked for, of that without a
+/// view heap of ours, without free slots in it, given.
+static ASKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The counters' buffer of the card's (unordered access) and the one they
+/// are copied to, mapped.
+fn counters(device: &ID3D12Device) -> Option<(ID3D12Resource, ID3D12Resource, usize)> {
+    let gpu = buffer(device, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut back: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation and mapping of a readback buffer.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).ok()?;
+        let back = back?;
+        let mut data = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut data)).ok()?;
+        crate::host::name(&gpu, || "native ray-tracing counters".into());
+        Some((gpu, back, data as usize))
+    }
+}
+
+/// The counters copied to where we read them, in `list` (at a top-level
+/// build: every frame).
+fn copy_counters(state: &State, list: &ID3D12GraphicsCommandList4) {
+    let Some((gpu, back, _)) = &state.counters else { return };
+    let transition = |before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(Some(gpu.clone())),
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    // SAFETY: an open list; both buffers live in `state` for the process.
+    let release = |b: D3D12_RESOURCE_BARRIER| {
+        // SAFETY: a transition barrier made above, used and done with.
+        let t = std::mem::ManuallyDrop::into_inner(unsafe { b.Anonymous.Transition });
+        drop(std::mem::ManuallyDrop::into_inner(t.pResource));
+    };
+    let (to_copy, back_to_uav) = (
+        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        transition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+    );
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&to_copy));
+        list.CopyBufferRegion(back, 0, gpu, 0, 16);
+        list.ResourceBarrier(std::slice::from_ref(&back_to_uav));
+    }
+    release(to_copy);
+    release(back_to_uav);
+}
 
 /// Since the start: bottom builds made, top builds made, bottom builds left
 /// out (a geometry without a host copy), triangles, instances given,
@@ -227,6 +334,34 @@ fn say() {
         return;
     }
     *said = Some(std::time::Instant::now());
+    if victory_shader::traversal::native_trace_mode() != 0 {
+        let a = |i: usize| ASKED[i].load(Relaxed);
+        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_ref() {
+            let mut c = [0u32; 4];
+            if let Some((_, _, data)) = &state.counters {
+                // SAFETY: the mapped readback buffer holds 16 bytes of counters.
+                unsafe { std::ptr::copy_nonoverlapping(*data as *const u32, c.as_mut_ptr(), 4) };
+            }
+            let listed: Vec<String> = state.scenes.iter().map(|s| format!("{:#x}", s.title)).collect();
+            tracing::info!(
+                "native traces (VICTORY_RT_NATIVE_TRACE): the scenes' word asked for {} times, given {}, {} without a view heap of ours, {} without free slots; shader waves with the table {}, that found a scene {}; lanes traced {}, hits {}; {} top-level structures seen at {} title addresses, {} listed (a place given up {} times): {}",
+                a(0),
+                a(3),
+                a(1),
+                a(2),
+                c[0],
+                c[1],
+                c[2],
+                c[3],
+                STATS[1].load(Relaxed),
+                state.titles.len(),
+                state.scenes.len(),
+                state.replaced,
+                listed.join(" ")
+            );
+        }
+    }
     let g = |i: usize| STATS[i].load(Relaxed);
     tracing::info!(
         "native ray-tracing builds (VICTORY_BVH_NATIVE): bottom {} built, {} left out (no host copy of a geometry); top {} built, {} instances given, {} left out (unknown bottom structure); {} failed; {} triangles; {} MB of structures",
@@ -499,6 +634,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
     }
     if recorded {
         uav_barrier(&list);
+        copy_counters(state, &list);
     }
     drop(guard);
     say();

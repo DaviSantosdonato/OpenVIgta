@@ -6290,6 +6290,18 @@ impl<'a> Lower<'a> {
         let outer = self.begin_guarded(Some(usable));
         let (found, scene) = self.s.native_scene(self.cur, base, d0, d1);
         let tracing = self.s.m.bin(self.cur, Bin::And, found, active);
+        // Counted per wave (`native_rt` logs them): waves with the table,
+        // waves that found a scene, lanes traced.
+        let c = self.cur;
+        let (first, traced) = (self.s.wave_first(c), self.s.wave_count(c, tracing));
+        let i32t = self.s.t.i32;
+        let found_n = self.s.m.cast(c, Cast::ZExt, found, i32t);
+        let counting = self.begin_guarded(Some(first));
+        let one = self.s.m.i32(1);
+        for (k, x) in [one, found_n, traced].into_iter().enumerate() {
+            self.s.native_count(self.cur, base, k as u32, x);
+        }
+        self.end_guarded(counting, &[]);
         let inner = self.begin_guarded(Some(tracing));
         let c = self.cur;
         let (flags, mask) = (self.s.m.i32(n.flags), self.s.m.i32(0xFF));
@@ -6311,10 +6323,14 @@ impl<'a> Lower<'a> {
             k += 1;
         }
         if n.distance.is_some() {
-            let i32t = self.s.t.i32;
             let bits = self.s.m.cast(c, Cast::Bitcast, t, i32t);
             news.push((self.s.m.select(c, hit, bits, olds[k]), olds[k]));
         }
+        // (and the lanes that hit)
+        let (first, hits) = (self.s.wave_first(c), self.s.wave_count(c, hit));
+        let counting = self.begin_guarded(Some(first));
+        self.s.native_count(self.cur, base, 3, hits);
+        self.end_guarded(counting, &[]);
         let traced = self.end_guarded(inner, &news);
         let no = self.s.m.bool(false);
         let mut both = vec![(found, no)];

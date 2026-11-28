@@ -76,14 +76,26 @@ const SHADOW: u32 = 1 | 4 | 0x200;
 // before the loop. Every other register the loop writes is dead there,
 // back to its value from before the loop (v20, v28, v59), or read after the
 // loop only in lanes the loop did not run.
-const KNOWN: &[Spec] = &[Spec {
-    shader: "559d9f0184e15fe3",
-    header: 0x14a8,
-    lanes: Some(Reg::S(22)),
-    hit: Some((Reg::V(17), 1)),
-    distance: Some(Reg::V(15)),
-    flags: SHADOW,
-}];
+//
+// The distant (sun) shadows' plain rays are the same function: after the loop
+// only the hit word ("!= 0", bit 2) and the step count are read, the extent
+// is a constant 20.0 and no distance is kept.
+// e8c962358d862e3f (RTDistantShadowTraceLeakPlug32), 0x0908: lanes of s78,
+// hit word v31 (0x1500 reads it and the count v32).
+// afeea48bbb9913ad (…LeakPlugTemporalUpsample4X32), 0x0978: lanes of s62,
+// hit word v33 (0x15b8 reads it and the count v35).
+const KNOWN: &[Spec] = &[
+    Spec {
+        shader: "559d9f0184e15fe3",
+        header: 0x14a8,
+        lanes: Some(Reg::S(22)),
+        hit: Some((Reg::V(17), 1)),
+        distance: Some(Reg::V(15)),
+        flags: SHADOW,
+    },
+    Spec { shader: "e8c962358d862e3f", header: 0x0908, lanes: Some(Reg::S(78)), hit: Some((Reg::V(31), 1)), distance: None, flags: SHADOW },
+    Spec { shader: "afeea48bbb9913ad", header: 0x0978, lanes: Some(Reg::S(62)), hit: Some((Reg::V(33), 1)), distance: None, flags: SHADOW },
+];
 
 /// `VICTORY_RT_NATIVE_TRACE` (local): 1, the known regions are replaced;
 /// 2, likewise, and every ray that finds a host structure counts as a hit (a
@@ -103,7 +115,7 @@ pub fn native_trace_mode() -> u8 {
 pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let spec = KNOWN.iter().find(|k| k.shader == shader.to_ascii_lowercase())?;
     let mode = native_trace_mode();
-    (mode != 0).then(|| format!("native trace {mode} flags {:#x} v1", flags(spec)).into_bytes())
+    (mode != 0).then(|| format!("native trace {mode} flags {:#x} v2 counted", flags(spec)).into_bytes())
 }
 
 thread_local! {

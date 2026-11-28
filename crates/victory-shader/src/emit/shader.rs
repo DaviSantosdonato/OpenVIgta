@@ -539,6 +539,32 @@ impl Shader {
         (found, scene)
     }
 
+    /// Adds `value` to counter `dword` of the native traces' counters (a
+    /// raw buffer in the view heap slot after the scenes the lookup table at
+    /// `base` is followed by; local, native ray tracing).
+    pub fn native_count(&mut self, block: usize, base: V, dword: u32, value: V) {
+        let i32t = self.t.i32;
+        let slot = self.m.i32(1 + NATIVE_SCENES);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, base, slot);
+        let h = self.heap_handle_at(block, at, false, false, (11 | 0x1000, 0), true);
+        let (add, byte, undef) = (self.m.i32(0), self.m.i32(4 * dword), self.m.undef(i32t));
+        self.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, undef, undef, value]);
+    }
+
+    /// `WaveIsFirstLane()`.
+    pub fn wave_first(&mut self, block: usize) -> V {
+        self.flags |= flags::WAVE_OPS;
+        let i1 = self.t.i1;
+        self.op(block, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[])
+    }
+
+    /// `WaveActiveCountBits(b)`.
+    pub fn wave_count(&mut self, block: usize, b: V) -> V {
+        self.flags |= flags::WAVE_OPS;
+        let i32t = self.t.i32;
+        self.op(block, "waveAllOp", Attr::NoUnwind, i32t, 135, &[b])
+    }
+
     /// A ray query (`RayQuery<flags>`): its handle. Declares inline ray
     /// tracing.
     pub fn ray_query(&mut self, block: usize, flags: u32) -> V {

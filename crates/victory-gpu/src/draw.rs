@@ -1659,7 +1659,7 @@ impl State {
                 0 => None,
                 h => crate::descriptor::heap(h as This).host(),
             };
-            return heap.and_then(crate::native_rt::heap_base).unwrap_or(u32::MAX);
+            return crate::native_rt::scenes_word(heap);
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
