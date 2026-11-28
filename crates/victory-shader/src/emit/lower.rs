@@ -6537,13 +6537,17 @@ impl<'a> Lower<'a> {
         let guard = self.guard(b, i)?;
         let zero = self.s.m.f32(0);
         let extent = float(self, n.extent)?;
+        let tmin = float(self, n.tmin)?;
+        // (the host takes no minimum below 0)
+        let below = self.s.m.cmp(self.cur, pred::OLT, tmin, zero);
+        let tmin = self.s.m.select(self.cur, below, zero, tmin);
         let [ox, oy, oz] = n.origin;
         let [dx, dy, dz] = n.direction;
         let ray = [
             float(self, ox)?,
             float(self, oy)?,
             float(self, oz)?,
-            zero,
+            tmin,
             float(self, dx)?,
             float(self, dy)?,
             float(self, dz)?,
@@ -6557,7 +6561,7 @@ impl<'a> Lower<'a> {
             let bit = self.boolean(m, self.cur)?;
             active = self.s.m.bin(self.cur, Bin::And, active, bit);
         }
-        let positive = self.s.m.cmp(self.cur, pred::OGT, extent, zero);
+        let positive = self.s.m.cmp(self.cur, pred::OGT, extent, tmin);
         active = self.s.m.bin(self.cur, Bin::And, active, positive);
         let mut olds = Vec::new();
         for &r in n.hits.iter().chain(&n.distance) {
