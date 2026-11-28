@@ -181,7 +181,25 @@ struct State {
     /// times a listed scene gave its place to another.
     titles: HashSet<u64>,
     replaced: u64,
+    /// The geometry pool (upload memory, mapped; see [`geometry_words`]),
+    /// the dwords used (from 1: 0 names none), and per bottom structure (by
+    /// the title's address) its entry and words.
+    geometry_pool: Option<(ID3D12Resource, usize)>,
+    pool_used: u32,
+    geometry: HashMap<u64, (u32, Vec<u32>)>,
+    /// The instance tables' ring (upload memory, mapped), the one written
+    /// last, and whether a scene's instances changed since.
+    tables: Option<(ID3D12Resource, usize)>,
+    table_now: u32,
+    tables_stale: bool,
 }
+
+/// The geometry pool's bytes (`victory_shader::emit::Shader::native_geometry`):
+/// append-only, so that what a dispatch in flight reads stays.
+const POOL_BYTES: u64 = 64 << 20;
+
+/// The instance tables' ring: `NATIVE_TABLES` of `NATIVE_TABLE_BYTES`.
+const TABLES_BYTES: u64 = victory_shader::emit::NATIVE_TABLES as u64 * victory_shader::emit::NATIVE_TABLE_BYTES as u64;
 
 // SAFETY: D3D12 resources are free-threaded; the map is behind the mutex.
 unsafe impl Send for State {}
@@ -192,6 +210,8 @@ struct Scene {
     title: u64,
     gpu: u64,
     buffer: ID3D12Resource,
+    /// Per instance, its bottom structure's geometry pool entry (0: none).
+    instances: Vec<u32>,
 }
 
 /// The lookup table's bytes: the count, then per scene its title range in
@@ -219,7 +239,7 @@ fn note_scene(state: &mut State, device: &ID3D12Device, title: u64) {
         return;
     }
     let most = victory_shader::emit::NATIVE_SCENES as usize;
-    let scene = Scene { title, gpu, buffer };
+    let scene = Scene { title, gpu, buffer, instances: Vec::new() };
     if let Some(at) = state.scenes.iter().position(|s| s.title == title) {
         state.scenes[at] = scene;
     } else if state.scenes.len() < most {
@@ -249,10 +269,15 @@ fn note_scene(state: &mut State, device: &ID3D12Device, title: u64) {
 
 /// The lookup table's buffer, in upload memory, mapped: its address.
 fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, usize)> {
+    upload(device, TABLE_BYTES, "native ray-tracing scenes' lookup table")
+}
+
+/// A buffer in upload memory of `bytes`, zeroed and mapped: its address.
+fn upload(device: &ID3D12Device, bytes: u64, what: &'static str) -> Option<(ID3D12Resource, usize)> {
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: TABLE_BYTES.next_multiple_of(256),
+        Width: bytes.next_multiple_of(256),
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -267,8 +292,8 @@ fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, usize)> {
         let made = made?;
         let mut data = std::ptr::null_mut();
         made.Map(0, None, Some(&mut data)).ok()?;
-        std::ptr::write_bytes(data.cast::<u8>(), 0, TABLE_BYTES as usize);
-        crate::host::name(&made, || "native ray-tracing scenes' lookup table".into());
+        std::ptr::write_bytes(data.cast::<u8>(), 0, bytes as usize);
+        crate::host::name(&made, || what.into());
         Some((made, data as usize))
     }
 }
@@ -287,8 +312,9 @@ fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
     let (base, written) = match state.heaps.get(&key) {
         Some(&run) => run,
         // Held for the heap's life, as the memory copies' slots are: the
-        // table, the scenes, the counters.
-        None => match heap.dynamic(2 + victory_shader::emit::NATIVE_SCENES) {
+        // table, the scenes, the counters, the geometry pool, the instance
+        // tables.
+        None => match heap.dynamic(4 + victory_shader::emit::NATIVE_SCENES) {
             Some(base) => (base, u64::MAX),
             None => {
                 ASKED[2].fetch_add(1, Relaxed);
@@ -309,6 +335,19 @@ fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if let Some((counters, _, _)) = &state.counters {
             heap.raw_uav_at(base + 1 + victory_shader::emit::NATIVE_SCENES, counters, 0, 256);
         }
+        if state.geometry_pool.is_none() {
+            state.geometry_pool = upload(&device, POOL_BYTES, "native ray-tracing geometry pool");
+            state.pool_used = 1;
+        }
+        if state.tables.is_none() {
+            state.tables = upload(&device, TABLES_BYTES, "native ray-tracing instance tables");
+        }
+        if let Some((pool, _)) = &state.geometry_pool {
+            heap.raw_srv_at(base + 2 + victory_shader::emit::NATIVE_SCENES, pool, POOL_BYTES);
+        }
+        if let Some((tables, _)) = &state.tables {
+            heap.raw_srv_at(base + 3 + victory_shader::emit::NATIVE_SCENES, tables, TABLES_BYTES);
+        }
         for i in 0..victory_shader::emit::NATIVE_SCENES {
             match state.scenes.get(i as usize) {
                 Some(s) => heap.scene_at(base + 1 + i, Some(&s.buffer), s.gpu),
@@ -317,7 +356,108 @@ fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
         }
         state.heaps.insert(key, (base, state.scene_version));
     }
-    Some(base)
+    if state.tables_stale {
+        write_tables(state);
+    }
+    // (the instance table this dispatch reads: the top byte)
+    Some(base | state.table_now << 24)
+}
+
+/// A bottom structure's geometries as the shaders read them from the pool:
+/// the count, then per geometry its index buffer, vertices (title
+/// addresses, low and high dword), stride, index format | vertex format <<
+/// 16, transform (title address; 0 for none).
+fn geometry_words(geometries: &[Geometry]) -> Vec<u32> {
+    let mut w = vec![geometries.len() as u32];
+    for g in geometries {
+        let ib = if g.index_count > 0 { g.index_buffer } else { 0 };
+        w.extend_from_slice(&[
+            ib as u32,
+            (ib >> 32) as u32,
+            g.vertex_start as u32,
+            (g.vertex_start >> 32) as u32,
+            g.vertex_stride as u32,
+            g.index_format & 0xFFFF | g.vertex_format << 16,
+            g.transform as u32,
+            (g.transform >> 32) as u32,
+        ]);
+    }
+    w
+}
+
+/// The bottom structure the title built at `dest` has these geometries:
+/// in the pool (again only if they changed; a full pool takes no more).
+fn note_geometry(state: &mut State, device: &ID3D12Device5, dest: u64, geometries: &[Geometry]) {
+    let words = geometry_words(geometries);
+    if state.geometry.get(&dest).is_some_and(|(_, w)| *w == words) {
+        return;
+    }
+    if state.geometry_pool.is_none()
+        && let Ok(plain) = device.cast::<ID3D12Device>()
+    {
+        state.geometry_pool = upload(&plain, POOL_BYTES, "native ray-tracing geometry pool");
+        state.pool_used = 1;
+    }
+    let Some((_, data)) = &state.geometry_pool else { return };
+    let at = state.pool_used;
+    if u64::from(at) * 4 + words.len() as u64 * 4 > POOL_BYTES {
+        POOL_FULL.fetch_add(1, Relaxed);
+        return;
+    }
+    // SAFETY: inside the mapped pool (checked above); dwords no dispatch reads yet.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), (*data as *mut u32).add(at as usize), words.len()) };
+    state.pool_used += words.len() as u32;
+    state.geometry.insert(dest, (at, words));
+}
+
+/// Geometry ranges past the end of their host copy ([`host_address`]).
+static SHORT: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_BVH_NATIVE_SHORT_OUT=1`: a bottom structure with a range past
+/// the end of its host copy is left out (else it is built, reading past it).
+fn short_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_NATIVE_SHORT_OUT").is_some_and(|v| v == "1"))
+}
+
+/// Bottom structures left out of the full geometry pool.
+static POOL_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// The pool entry of the bottom structure the title's `at` names (0: none).
+fn geometry_of(state: &State, mut at: u64) -> u32 {
+    for _ in 0..4 {
+        if let Some((entry, _)) = state.geometry.get(&at) {
+            return *entry;
+        }
+        match state.aliases.get(&at) {
+            Some(&a) => at = a,
+            None => return 0,
+        }
+    }
+    0
+}
+
+/// The scenes' instances into the next instance table of the ring: per
+/// scene (in the lookup table's order) its instances' start and count, then
+/// the instances' pool entries.
+fn write_tables(state: &mut State) {
+    state.tables_stale = false;
+    let Some((_, data)) = &state.tables else { return };
+    let most = (victory_shader::emit::NATIVE_TABLE_BYTES / 4) as usize;
+    let head = 2 * victory_shader::emit::NATIVE_SCENES as usize;
+    let mut words = vec![0u32; head];
+    for (i, s) in state.scenes.iter().enumerate() {
+        let n = s.instances.len().min(most - words.len());
+        words[2 * i] = words.len() as u32;
+        words[2 * i + 1] = n as u32;
+        words.extend_from_slice(&s.instances[..n]);
+    }
+    let next = (state.table_now + 1) % victory_shader::emit::NATIVE_TABLES;
+    let at = next as usize * most;
+    // SAFETY: inside the mapped ring; the table the dispatches recorded since
+    // the last `NATIVE_TABLES - 1` writes read is another.
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), (*data as *mut u32).add(at), words.len()) };
+    state.table_now = next;
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -522,6 +662,117 @@ pub fn builds(list: *const Object, builds: Vec<Build>) -> bool {
 /// copies, refreshing them, asking for prebuild sizes.
 static CPU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+/// `VICTORY_BVH_NATIVE_LEAVE_FORMAT`: bottom structures with a geometry of
+/// this vertex format (DXGI number) are left out (local A/B tests).
+fn leave_format() -> Option<u32> {
+    static F: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("VICTORY_BVH_NATIVE_LEAVE_FORMAT").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+/// Reads `len` bytes of the title's memory at `at` (as the CPU has it), if
+/// they are there.
+fn read_title(at: u64, len: usize) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out = vec![0u8; len];
+    let mut got = 0usize;
+    // SAFETY: a read of our own process into `out`, which holds `len` bytes.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const std::ffi::c_void, out.as_mut_ptr().cast(), len, &mut got) };
+    (ok != 0 && got == len).then_some(out)
+}
+
+/// Local diagnostics (`VICTORY_RT_GEOMETRY_CHECK=1`), once per bottom
+/// structure's title address: its geometries' vertex bounds as title memory
+/// holds them for the CPU (geometries checked, unreadable, with a value not
+/// finite, by largest extent: < 10, < 100, < 1000, < 10000, more; indices
+/// past the vertex count; transforms not finite or past 1000 in scale).
+fn check_geometry(dest: u64, geometries: &[Geometry]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RT_GEOMETRY_CHECK").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static SEEN: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    static C: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(dest) {
+        return;
+    }
+    let f = |b: &[u8], o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap_or_default());
+    for g in geometries {
+        C[0].fetch_add(1, Relaxed);
+        let size = bytes_of(g.vertex_format) as usize;
+        let (n, stride) = (g.vertex_count as usize, g.vertex_stride as usize);
+        if n == 0 || n > 8_000_000 || stride < size.min(8) {
+            continue;
+        }
+        let Some(b) = read_title(g.vertex_start, (n - 1) * stride + size) else {
+            C[1].fetch_add(1, Relaxed);
+            continue;
+        };
+        let three = g.vertex_format == DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
+        let (mut lo, mut hi, mut finite) = ([f32::MAX; 3], [f32::MIN; 3], true);
+        for v in 0..n {
+            let o = v * stride;
+            let p = [f(&b, o), f(&b, o + 4), if three { f(&b, o + 8) } else { 0.0 }];
+            for k in 0..3 {
+                if !p[k].is_finite() {
+                    finite = false;
+                    continue;
+                }
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        if !finite {
+            C[2].fetch_add(1, Relaxed);
+        }
+        let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
+        let bucket = match extent {
+            e if e < 10.0 => 3,
+            e if e < 100.0 => 4,
+            e if e < 1000.0 => 5,
+            e if e < 10000.0 => 6,
+            _ => 7,
+        };
+        C[bucket].fetch_add(1, Relaxed);
+        let mut past = 0u32;
+        if g.index_count > 0 && g.index_buffer != 0 && g.index_format == DXGI_FORMAT_R16_UINT.0 as u32 {
+            if let Some(ib) = read_title(g.index_buffer, g.index_count as usize * 2) {
+                past = ib.chunks_exact(2).map(|c| u32::from(u16::from_le_bytes([c[0], c[1]]))).filter(|&i| i >= g.vertex_count).count() as u32;
+            }
+            if past > 0 {
+                C[8].fetch_add(1, Relaxed);
+            }
+        }
+        let mut moved = String::new();
+        if g.transform != 0
+            && let Some(t) = read_title(g.transform, 48)
+        {
+            let m: Vec<f32> = (0..12).map(|k| f(&t, 4 * k)).collect();
+            let scale = [0, 1, 2, 4, 5, 6, 8, 9, 10].iter().map(|&k| m[k].abs()).fold(0.0f32, f32::max);
+            if m.iter().any(|x| !x.is_finite()) || scale > 1000.0 {
+                C[9].fetch_add(1, Relaxed);
+            }
+            moved = format!(" transform {m:?}");
+        }
+        if (bucket >= 6 || !finite || past > 0) && TOLD.fetch_add(1, Relaxed) < 40 {
+            tracing::info!(
+                "geometry check: bottom structure {dest:#x}: format {} stride {stride} vertices {n} indices {} ({past} past the vertices), bounds {lo:?}..{hi:?}{}{moved}",
+                g.vertex_format,
+                g.index_count,
+                if finite { "" } else { ", values not finite" }
+            );
+        }
+    }
+    if C[0].load(Relaxed) % 2000 < geometries.len() as u64 {
+        let c: Vec<u64> = C.iter().map(|x| x.load(Relaxed)).collect();
+        tracing::info!(
+            "geometry check (VICTORY_RT_GEOMETRY_CHECK): {} geometries, {} unreadable, {} with values not finite; extents <10 {}, <100 {}, <1000 {}, <10000 {}, more {}; {} with indices past the vertices; {} transforms odd; {} ranges past their host copy's end (all builds); {} left out of the full pool",
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], SHORT.load(Relaxed), POOL_FULL.load(Relaxed)
+        );
+    }
+}
+
 fn bytes_of(format: u32) -> u64 {
     match DXGI_FORMAT(format as i32) {
         DXGI_FORMAT_R32G32B32_FLOAT => 12,
@@ -547,6 +798,13 @@ fn host_address(host: &HostList, at: u64, len: u64) -> Option<u64> {
     let shadow = crate::shadow::find(at, len.max(1));
     CPU[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     let shadow = shadow?;
+    // (a range past the end of its host copy: the build would read past it)
+    if shadow.left(at) < len {
+        SHORT.fetch_add(1, Relaxed);
+        if short_out() {
+            return None;
+        }
+    }
     let len = len.min(shadow.left(at));
     let began = std::time::Instant::now();
     shadow.refresh(host, at, len);
@@ -683,8 +941,9 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                 let mut descs = Vec::with_capacity(geometries.len());
                 let mut triangles = 0u64;
                 let mut whole = true;
+                check_geometry(*dest, geometries);
                 for g in geometries {
-                    if g.kind != 0 {
+                    if g.kind != 0 || leave_format() == Some(g.vertex_format) {
                         whole = false;
                         break;
                     }
@@ -745,6 +1004,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: descs.as_ptr() },
                 };
                 if build_one(state, &device, host, &list, *dest, &inputs) {
+                    note_geometry(state, &device, *dest, geometries);
                     STATS[0].fetch_add(1, Relaxed);
                     STATS[3].fetch_add(triangles, Relaxed);
                     recorded = true;
@@ -756,6 +1016,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                 state.scratch_used = 0;
                 state.batch.clear();
                 let mut kept: Vec<u8> = Vec::with_capacity(instances.len());
+                let mut entries: Vec<u32> = Vec::with_capacity(instances.len() / 64);
                 // What the title's top levels hold (local diagnostics, once per title address).
                 {
                     static TOLD: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
@@ -779,6 +1040,22 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                         }
                         let mut by_mask: Vec<(u8, usize)> = by_mask.into_iter().collect();
                         by_mask.sort_by(|a, b| b.1.cmp(&a.1));
+                        let f = |c: &[u8], k: usize| f32::from_le_bytes(c[4 * k..4 * k + 4].try_into().unwrap_or_default());
+                        let mut odd = 0;
+                        let mut far = 0;
+                        let mut most = 0.0f32;
+                        for c in instances.chunks_exact(64) {
+                            let m: Vec<f32> = (0..12).map(|k| f(c, k)).collect();
+                            let scale = [0, 1, 2, 4, 5, 6, 8, 9, 10].iter().map(|&k| m[k].abs()).fold(0.0f32, f32::max);
+                            if m.iter().any(|x| !x.is_finite()) || scale > 1000.0 {
+                                odd += 1;
+                            }
+                            most = most.max(scale);
+                            if [3, 7, 11].iter().any(|&k| m[k].abs() > 100_000.0) {
+                                far += 1;
+                            }
+                        }
+                        tracing::info!("a top level at {dest:#x}: {odd} transforms not finite or past 1000 in scale (most {most}), {far} past 100 km");
                         tracing::info!(
                             "a top level at {dest:#x} of the title's: {n} instances, {unmasked} of mask 0, {copies} the same bottom level and transform as another; masks {:?}",
                             &by_mask[..by_mask.len().min(8)]
@@ -802,6 +1079,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                     };
                     kept.extend_from_slice(&chunk[..56]);
                     kept.extend_from_slice(&ours.to_le_bytes());
+                    entries.push(if ours == 0 { 0 } else { geometry_of(state, at) });
                 }
                 let n = (kept.len() / 64) as u32;
                 let address = if n == 0 {
@@ -825,6 +1103,12 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                 if build_one(state, &device, host, &list, *dest, &inputs) {
                     if let Ok(plain) = device.cast::<ID3D12Device>() {
                         note_scene(state, &plain, *dest);
+                    }
+                    if let Some(s) = state.scenes.iter_mut().find(|s| s.title == *dest)
+                        && s.instances != entries
+                    {
+                        s.instances = entries;
+                        state.tables_stale = true;
                     }
                     STATS[1].fetch_add(1, Relaxed);
                     STATS[4].fetch_add(u64::from(n), Relaxed);

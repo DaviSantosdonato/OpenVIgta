@@ -6235,12 +6235,11 @@ impl<'a> Lower<'a> {
     fn native(&mut self, inst: &Inst, n: &crate::traversal::Native, b: usize, i: usize) -> Result<(), Why> {
         use crate::traversal::{Cand, Native};
         const NO_VALUE: Why = "a native step's operand without a value";
-        let scenes = RootType::Other(super::shader::USER_NATIVE_SCENES);
         match n {
             Native::Trace(t) => self.native_trace(inst, t, b, i),
             Native::Find { base, scene, path } => {
                 let (d0, d1) = (self.native_int(inst, base[0])?, self.native_int(inst, base[1])?);
-                let word = self.host_word(scenes, 0, 0);
+                let word = self.native_word();
                 let none = self.s.m.i32(u32::MAX);
                 let usable = self.s.m.cmp(self.cur, pred::NE, word, none);
                 let outer = self.begin_guarded(Some(usable));
@@ -6291,7 +6290,7 @@ impl<'a> Lower<'a> {
                 let zero = self.s.m.i32(0);
                 let found = self.s.m.cmp(self.cur, pred::NE, on, zero);
                 active = self.s.m.bin(self.cur, Bin::And, active, found);
-                let word = self.host_word(scenes, 0, 0);
+                let word = self.native_word();
                 let index = self.i32_of(inst.read(*scene).ok_or(NO_VALUE)?)?;
                 let q = self.native_query(*query);
                 let tracing = self.begin_guarded(Some(active));
@@ -6323,7 +6322,7 @@ impl<'a> Lower<'a> {
                 let more = self.end_guarded(at, &[(more, no)])[0];
                 // Counted per wave, for the closest-hit walks: candidates looked at (counter 4).
                 if query.flags & 4 == 0 {
-                    let word = self.host_word(scenes, 0, 0);
+                    let word = self.native_word();
                     let c = self.cur;
                     let (first, n) = (self.s.wave_first(c), self.s.wave_count(c, more));
                     let counting = self.begin_guarded(Some(first));
@@ -6367,6 +6366,7 @@ impl<'a> Lower<'a> {
                             self.s.m.bin(c, Bin::Shl, g, by)
                         }
                         Cand::Const(x) => self.s.m.i32(x),
+                        Cand::Vertex(_) | Cand::ObjectToWorld(_) => return Err("a candidate's vertex or transform"),
                     };
                     news.push((x, olds[k]));
                     k += 1;
@@ -6400,7 +6400,7 @@ impl<'a> Lower<'a> {
                 }
                 // Counted per wave, for the closest-hit walks: candidates committed (counter 5).
                 if query.flags & 4 == 0 {
-                    let word = self.host_word(scenes, 0, 0);
+                    let word = self.native_word();
                     let c = self.cur;
                     let (first, n) = (self.s.wave_first(c), self.s.wave_count(c, yes));
                     let counting = self.begin_guarded(Some(first));
@@ -6425,7 +6425,7 @@ impl<'a> Lower<'a> {
                     olds.push(self.i32_of(inst.read(r).ok_or(NO_VALUE)?)?);
                 }
                 let q = self.native_query(*query);
-                let word = self.host_word(scenes, 0, 0);
+                let word = self.native_word();
                 let at = self.begin_guarded(Some(cond));
                 let c = self.cur;
                 let status = self.s.ray_query_committed_status(c, q);
@@ -6479,15 +6479,20 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
-            Native::Committed { query, what, path, keep } => {
+            Native::Committed { query, what, path, scene, keep } => {
                 // The console's read (the region's path), then the query's
-                // value where the walk was native.
-                let w = inst.writes.iter().find(|w| matches!(w.0, Reg::V(_))).map(|w| w.1).ok_or(NO_VALUE)?;
-                let read = if *keep {
+                // value where the walk was native (one per dword the load
+                // writes).
+                let mut ws: Vec<(Reg, Value)> = inst.writes.iter().filter(|w| matches!(w.0, Reg::V(_))).copied().collect();
+                ws.sort_by_key(|w| w.0);
+                if ws.is_empty() {
+                    return Err(NO_VALUE);
+                }
+                let reads: Vec<V> = if *keep {
                     self.flat(inst, b, i)?;
-                    self.i32_of(w)?
+                    ws.iter().map(|w| self.i32_of(w.1)).collect::<Result<_, _>>()?
                 } else {
-                    self.s.m.i32(0)
+                    ws.iter().map(|_| self.s.m.i32(0)).collect()
                 };
                 let on = self.i32_of(inst.read(*path).ok_or(NO_VALUE)?)?;
                 let zero = self.s.m.i32(0);
@@ -6498,6 +6503,33 @@ impl<'a> Lower<'a> {
                 let q = self.native_query(*query);
                 let at = self.begin_guarded(Some(native));
                 let c = self.cur;
+                let several: Option<Vec<V>> = match *what {
+                    Cand::Vertex(k) => Some(self.native_vertex(inst, q, *scene, k)?.to_vec()),
+                    Cand::ObjectToWorld(row) => Some(
+                        (0..4u8)
+                            .map(|col| {
+                                let x = self.s.ray_query_matrix(c, q, 188, u32::from(row), col);
+                                self.as_int(x)
+                            })
+                            .collect(),
+                    ),
+                    _ => None,
+                };
+                if let Some(xs) = several {
+                    if xs.len() != ws.len() {
+                        return Err("a committed read of another size");
+                    }
+                    let pairs: Vec<(V, V)> = xs.into_iter().zip(reads).collect();
+                    let out = self.end_guarded(at, &pairs);
+                    for (w, x) in ws.iter().zip(out) {
+                        self.vals.insert(w.1, Val::I32(x));
+                    }
+                    return Ok(());
+                }
+                if ws.len() != 1 {
+                    return Err("a committed read of several dwords");
+                }
+                let (w, read) = (ws[0].1, reads[0]);
                 let x = match *what {
                     Cand::InstanceId => self.s.ray_query_candidate(c, q, 208),
                     Cand::HitGroup => self.s.ray_query_candidate(c, q, 215),
@@ -6510,6 +6542,7 @@ impl<'a> Lower<'a> {
                     }
                     Cand::Const(x) => self.s.m.i32(x),
                     Cand::RayT => return Err("a committed distance read"),
+                    Cand::Vertex(_) | Cand::ObjectToWorld(_) => unreachable!(),
                 };
                 let x = self.end_guarded(at, &[(x, read)])[0];
                 self.vals.insert(w, Val::I32(x));
@@ -6523,6 +6556,175 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// The native scenes' lookup table slot of the dispatch's scenes word
+    /// (`USER_NATIVE_SCENES`, its low 24 bits; u32::MAX for none).
+    fn native_word(&mut self) -> V {
+        let word = self.host_word(RootType::Other(super::shader::USER_NATIVE_SCENES), 0, 0);
+        let c = self.cur;
+        let none = self.s.m.i32(u32::MAX);
+        let is_none = self.s.m.cmp(c, pred::EQ, word, none);
+        let low = self.s.m.i32(0xFF_FFFF);
+        let base = self.s.m.bin(c, Bin::And, word, low);
+        self.s.m.select(c, is_none, none, base)
+    }
+
+    /// `n` dwords of title memory at the 40-bit address `lo`, `hi`.
+    fn title_dwords(&mut self, lo: V, hi: V, n: u8) -> Vec<V> {
+        let (h, byte) = self.memory(lo, hi, None, false);
+        let c = self.cur;
+        let (iu, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8((1u8 << n) - 1), self.s.m.i32(4));
+        let res = self.s.t.res_ret;
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, byte, iu, mask, align]);
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// `lo`, `hi` plus the unsigned `off`.
+    fn add64(&mut self, lo: V, hi: V, off: V) -> (V, V) {
+        let c = self.cur;
+        let sum = self.s.m.bin(c, Bin::Add, lo, off);
+        let wrapped = self.s.m.cmp(c, pred::IULT, sum, lo);
+        let one = self.s.m.cast(c, Cast::ZExt, wrapped, self.s.t.i32);
+        (sum, self.s.m.bin(c, Bin::Add, hi, one))
+    }
+
+    /// The committed triangle's vertex `k`, x, y, z (as integers) in its
+    /// bottom level's space: from the geometry the host recorded at the
+    /// bottom-level build (its pool entry, which the instance table of the
+    /// dispatch's version names per instance), read from title memory
+    /// through its index buffer and transform. Zeros where none is known.
+    fn native_vertex(&mut self, inst: &Inst, q: V, scene: Reg, k: u8) -> Result<[V; 3], Why> {
+        use super::shader::{NATIVE_SCENES, NATIVE_TABLE_BYTES};
+        let word = self.host_word(RootType::Other(super::shader::USER_NATIVE_SCENES), 0, 0);
+        let scene = self.i32_of(inst.read(scene).ok_or("a vertex read without the scene")?)?;
+        let c = self.cur;
+        let k_ = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (low, k24) = (k_(self, 0xFF_FFFF), k_(self, 24));
+        let base = self.s.m.bin(c, Bin::And, word, low);
+        let version = self.s.m.bin(c, Bin::LShr, word, k24);
+        let (index, geometry, primitive) =
+            (self.s.ray_query_candidate(c, q, 207), self.s.ray_query_candidate(c, q, 209), self.s.ray_query_candidate(c, q, 210));
+        let (pool, tables) = self.s.native_geometry(c, base);
+        let i32t = self.s.t.i32;
+        let load = |l: &mut Self, h: V, byte: V, n: u8| -> Vec<V> {
+            let c = l.cur;
+            let (iu, mask, align) = (l.s.m.undef(i32t), l.s.m.i8((1u8 << n) - 1), l.s.m.i32(4));
+            let res = l.s.t.res_ret;
+            let r = l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, byte, iu, mask, align]);
+            (0..n)
+                .map(|j| {
+                    let x = l.s.m.extract(c, r, u32::from(j));
+                    l.as_int(x)
+                })
+                .collect()
+        };
+        // The table: per scene its instances' start (in dwords) and count.
+        let (size, k8, k4) = (k_(self, NATIVE_TABLE_BYTES), k_(self, 8), k_(self, 4));
+        let table = self.s.m.bin(c, Bin::Mul, version, size);
+        let at = self.s.m.bin(c, Bin::Mul, scene, k8);
+        let at = self.s.m.bin(c, Bin::Add, table, at);
+        let head = load(self, tables, at, 2);
+        let inside = self.s.m.cmp(c, pred::IULT, index, head[1]);
+        let at = self.s.m.bin(c, Bin::Add, head[0], index);
+        let at = self.s.m.bin(c, Bin::Mul, at, k4);
+        let at = self.s.m.bin(c, Bin::Add, table, at);
+        let entry = load(self, tables, at, 1)[0];
+        let zero = k_(self, 0);
+        let entry = self.s.m.select(c, inside, entry, zero);
+        // Its bottom level's geometries: the count, then 8 dwords each.
+        let at = self.s.m.bin(c, Bin::Mul, entry, k4);
+        let count = load(self, pool, at, 1)[0];
+        let some = self.s.m.cmp(c, pred::NE, entry, zero);
+        let listed = self.s.m.cmp(c, pred::IULT, geometry, count);
+        let known = self.s.m.bin(c, Bin::And, some, listed);
+        let _ = NATIVE_SCENES;
+        let reading = self.begin_guarded(Some(known));
+        let c = self.cur;
+        let one = k_(self, 1);
+        let at = self.s.m.bin(c, Bin::Mul, geometry, k8);
+        let at = self.s.m.bin(c, Bin::Add, at, one);
+        let at = self.s.m.bin(c, Bin::Add, at, entry);
+        let at = self.s.m.bin(c, Bin::Mul, at, k4);
+        let first = load(self, pool, at, 4);
+        let k16 = k_(self, 16);
+        let at2 = self.s.m.bin(c, Bin::Add, at, k16);
+        let second = load(self, pool, at2, 4);
+        let (ib_lo, ib_hi, vb_lo, vb_hi) = (first[0], first[1], first[2], first[3]);
+        let (stride, formats, tf_lo, tf_hi) = (second[0], second[1], second[2], second[3]);
+        // The index: R16_UINT (57), R32_UINT, or none (the vertex's place).
+        let (k3, kk) = (k_(self, 3), k_(self, u32::from(k)));
+        let j = self.s.m.bin(c, Bin::Mul, primitive, k3);
+        let j = self.s.m.bin(c, Bin::Add, j, kk);
+        let ffff = k_(self, 0xFFFF);
+        let index_format = self.s.m.bin(c, Bin::And, formats, ffff);
+        let r16 = k_(self, 57);
+        let is16 = self.s.m.cmp(c, pred::EQ, index_format, r16);
+        let (k2, k_4) = (k_(self, 2), k_(self, 4));
+        let width = self.s.m.select(c, is16, k2, k_4);
+        let off = self.s.m.bin(c, Bin::Mul, j, width);
+        let any = self.s.m.bin(c, Bin::Or, ib_lo, ib_hi);
+        let indexed = self.s.m.cmp(c, pred::NE, any, zero);
+        let fetching = self.begin_guarded(Some(indexed));
+        let (a_lo, a_hi) = self.add64(ib_lo, ib_hi, off);
+        let c = self.cur;
+        let not3 = k_(self, !3);
+        let aligned = self.s.m.bin(c, Bin::And, a_lo, not3);
+        let dword = self.title_dwords(aligned, a_hi, 1)[0];
+        let c = self.cur;
+        let k2b = k_(self, 2);
+        let half = self.s.m.bin(c, Bin::And, a_lo, k2b);
+        let k8b = k_(self, 8);
+        let shift = self.s.m.bin(c, Bin::Mul, half, k8b);
+        let shifted = self.s.m.bin(c, Bin::LShr, dword, shift);
+        let ffff = k_(self, 0xFFFF);
+        let short = self.s.m.bin(c, Bin::And, shifted, ffff);
+        let fetched = self.s.m.select(c, is16, short, dword);
+        let index = self.end_guarded(fetching, &[(fetched, j)])[0];
+        // The vertex: R32G32B32_FLOAT (6) or R32G32_FLOAT (z 0).
+        let c = self.cur;
+        let off = self.s.m.bin(c, Bin::Mul, index, stride);
+        let (v_lo, v_hi) = self.add64(vb_lo, vb_hi, off);
+        let xyz = self.title_dwords(v_lo, v_hi, 3);
+        let c = self.cur;
+        let vertex_format = self.s.m.bin(c, Bin::LShr, formats, k16);
+        let six = k_(self, 6);
+        let three = self.s.m.cmp(c, pred::EQ, vertex_format, six);
+        let z = self.s.m.select(c, three, xyz[2], zero);
+        let mut p = [self.as_float(xyz[0]), self.as_float(xyz[1]), self.as_float(z)];
+        // The geometry's transform (3x4, rows), if it has one.
+        let any = self.s.m.bin(c, Bin::Or, tf_lo, tf_hi);
+        let moved = self.s.m.cmp(c, pred::NE, any, zero);
+        let moving = self.begin_guarded(Some(moved));
+        let mut m: Vec<V> = Vec::with_capacity(12);
+        for row in 0..3u32 {
+            let k_row = self.s.m.i32(16 * row);
+            let (lo, hi) = self.add64(tf_lo, tf_hi, k_row);
+            m.extend(self.title_dwords(lo, hi, 4));
+        }
+        let c = self.cur;
+        let m: Vec<V> = m.into_iter().map(|x| self.as_float(x)).collect();
+        let mut q3 = [p[0], p[1], p[2]];
+        for (row, out) in q3.iter_mut().enumerate() {
+            let mut acc = m[4 * row + 3];
+            for col in 0..3 {
+                let t = self.s.m.bin(c, Bin::Mul, m[4 * row + col], p[col]);
+                acc = self.s.m.bin(c, Bin::Add, acc, t);
+            }
+            *out = acc;
+        }
+        let ints: Vec<V> = q3.iter().map(|&x| self.as_int(x)).collect();
+        let plain: Vec<V> = p.iter().map(|&x| self.as_int(x)).collect();
+        let pairs: Vec<(V, V)> = ints.into_iter().zip(plain).collect();
+        let moved = self.end_guarded(moving, &pairs);
+        p = [moved[0], moved[1], moved[2]];
+        let out = self.end_guarded(reading, &[(p[0], zero), (p[1], zero), (p[2], zero)]);
+        Ok([out[0], out[1], out[2]])
     }
 
     /// Walk `query`'s ray query, made in the entry block the first time.
@@ -6620,7 +6822,7 @@ impl<'a> Lower<'a> {
         }
         // (one query object for the program, made where every path passes)
         let query = self.s.ray_query(self.s.entry, n.flags);
-        let base = self.host_word(RootType::Other(super::shader::USER_NATIVE_SCENES), 0, 0);
+        let base = self.native_word();
         let none = self.s.m.i32(u32::MAX);
         let usable = self.s.m.cmp(self.cur, pred::NE, base, none);
         let outer = self.begin_guarded(Some(usable));

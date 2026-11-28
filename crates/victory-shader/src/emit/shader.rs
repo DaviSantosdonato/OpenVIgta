@@ -106,6 +106,11 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 pub const USER_NATIVE_SCENES: u32 = 0x110;
 /// The most native scenes a lookup table holds.
 pub const NATIVE_SCENES: u32 = 16;
+/// The native traces' instance tables (local, native ray tracing): a ring of
+/// this many, each of `NATIVE_TABLE_BYTES`, in the view heap slot after the
+/// geometry pool; the scenes word's top byte names the one a dispatch reads.
+pub const NATIVE_TABLES: u32 = 16;
+pub const NATIVE_TABLE_BYTES: u32 = 256 << 10;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -626,6 +631,24 @@ impl Shader {
         let f32t = self.t.f32;
         let c = self.m.i8(component);
         self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[query, c])
+    }
+
+    /// `CommittedObjectToWorld3x4()[row][column]` (`op` 188) and the like.
+    pub fn ray_query_matrix(&mut self, block: usize, query: V, op: u32, row: u32, column: u8) -> V {
+        let f32t = self.t.f32;
+        let (r, c) = (self.m.i32(row), self.m.i8(column));
+        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, op, &[query, r, c])
+    }
+
+    /// The native traces' geometry pool and instance tables (raw views in
+    /// the view heap slots after the counters, past the lookup table at
+    /// `base`).
+    pub fn native_geometry(&mut self, block: usize, base: V) -> (V, V) {
+        let (k2, k3) = (self.m.i32(2 + NATIVE_SCENES), self.m.i32(3 + NATIVE_SCENES));
+        let (a, b) = (self.m.bin(block, super::bitcode::Bin::Add, base, k2), self.m.bin(block, super::bitcode::Bin::Add, base, k3));
+        let pool = self.heap_handle_at(block, a, false, false, (11, 0), true);
+        let tables = self.heap_handle_at(block, b, false, false, (11, 0), true);
+        (pool, tables)
     }
 
     /// `CommittedTriangleFrontFace()`.

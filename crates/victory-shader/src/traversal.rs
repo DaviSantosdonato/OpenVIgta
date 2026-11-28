@@ -64,8 +64,9 @@ pub enum Native {
     End { query: Query, traced: Reg, hits: Vec<Reg>, distance: Option<Reg>, extra: Vec<(Reg, Out)>, all_hit: bool },
     /// After the region, a read of the structure for the committed hit: the
     /// query's value where `path` says the walk was native, the read's
-    /// otherwise (`keep`: the console's walk is there; else 0).
-    Committed { query: Query, what: Cand, path: Reg, keep: bool },
+    /// otherwise (`keep`: the console's walk is there; else 0). `scene`: the
+    /// scene's number ([`Native::Find`]), for [`Cand::Vertex`].
+    Committed { query: Query, what: Cand, path: Reg, scene: Reg, keep: bool },
     /// This instruction's registers get this value instead of what it reads
     /// (the structure's root, before a region whose walk is left out).
     Value(u32),
@@ -95,6 +96,11 @@ pub enum Cand {
     /// The instance's place among the top level's.
     InstanceIndex,
     Const(u32),
+    /// A vertex of the triangle (the code's k-th of the three it reads, in
+    /// program order): x, y, z in the bottom level's space (three dwords).
+    Vertex(u8),
+    /// The instance's object-to-world row (four dwords: its +0, +16, +32).
+    ObjectToWorld(u8),
 }
 
 /// What the code after a walk reads of its committed hit, besides hit words
@@ -294,7 +300,7 @@ pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader && !skipped(k)).map(|k| format!("{:#x}", k.header)).collect();
     let mode = native_trace_mode();
     (mode != 0 && !headers.is_empty())
-        .then(|| format!("native trace {mode} flags {:?} regions {} v8 masked", flag_override(), headers.join(",")).into_bytes())
+        .then(|| format!("native trace {mode} flags {:?} regions {} v9 vertices", flag_override(), headers.join(",")).into_bytes())
 }
 
 thread_local! {
@@ -427,6 +433,13 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
         u.after.len(),
         if r.textures { ", candidates tested (textures)" } else if candidate_test(p, r).is_some_and(|t| !t.first) { ", candidates tested (closest)" } else { "" }
     );
+    // (the tool's detail: each committed read after it, as answered)
+    let how = if std::env::var_os("VICTORY_TRAVERSAL_DETAIL").is_some() {
+        let list: Vec<String> = u.after.iter().map(|&((b, k), what)| format!("{:#x} {what:?}", p.blocks[b].insts[k].machine.offset)).collect();
+        format!("{how}; after: {}", list.join(", "))
+    } else {
+        how
+    };
     let all_hit = native_trace_mode() == 2;
     let keep = console_walk();
     let test = candidate_test(p, r).filter(|t| r.textures || !t.first);
@@ -444,8 +457,11 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     let mark = |mut blocks: Vec<ir::Block>| -> Vec<ir::Block> {
         for &((b, k), what) in &u.after {
             let i = &mut blocks[b].insts[k];
-            i.native = Some(Box::new(Native::Committed { query, what, path: Reg::S(OWN_PATH), keep }));
+            i.native = Some(Box::new(Native::Committed { query, what, path: Reg::S(OWN_PATH), scene: Reg::S(OWN_SCENE), keep }));
             i.reads.push((Reg::S(OWN_PATH), Value(u32::MAX)));
+            if matches!(what, Cand::Vertex(_)) {
+                i.reads.push((Reg::S(OWN_SCENE), Value(u32::MAX)));
+            }
         }
         if let Some((b, k)) = root {
             blocks[b].insts[k].native = Some(Box::new(Native::Value(1)));
@@ -459,6 +475,9 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     }
     if r.textures {
         return Err("it reads textures without a candidate test".into());
+    }
+    if u.after.iter().any(|a| matches!(a.1, Cand::Vertex(_))) {
+        return Err("it reads the triangle's vertices without a candidate walk".into());
     }
     if u.hits.is_empty() && u.distance.is_none() {
         return Err("nothing after it tests a hit".into());
@@ -904,8 +923,24 @@ fn uses(p: &Program, all: &[Region], r: &Region, join: usize, extent: Reg) -> Re
             if !from_hit(a, 10, &left, &hits, &def_inst, &mut loaded) {
                 continue;
             }
+            // (a read of the program's own constants, `s_getpc_b64` plus an
+            // offset the hit picks: no read of the structure)
+            if of_code(p, &defs, a) {
+                continue;
+            }
             reads_after.push(((b, k), field_of(p, &defs, i)?));
         }
+    }
+    let mut vertices: Vec<usize> = (0..reads_after.len()).filter(|&n| matches!(reads_after[n].1, Cand::Vertex(_))).collect();
+    vertices.sort_by_key(|&n| {
+        let ((b, k), _) = reads_after[n];
+        p.blocks[b].insts[k].machine.offset
+    });
+    if !matches!(vertices.len(), 0 | 3) {
+        return Err(format!("{} vertex reads after it", vertices.len()));
+    }
+    for (k, &n) in vertices.iter().enumerate() {
+        reads_after[n].1 = Cand::Vertex(k as u8);
     }
     let mut reads: Vec<(Reg, Value)> = Vec::new();
     let mut ordered = after.clone();
@@ -923,6 +958,27 @@ fn uses(p: &Program, all: &[Region], r: &Region, join: usize, extent: Reg) -> Re
         }
     }
     Ok(Uses { lanes, hits, distance, after: reads_after, reads })
+}
+
+/// Whether address `v` is made from `s_getpc_b64` (the program's own code).
+fn of_code(p: &Program, defs: &HashMap<Value, Def>, v: Value) -> bool {
+    let mut stack = vec![(v, 0u32)];
+    let mut seen: HashSet<Value> = HashSet::new();
+    while let Some((v, depth)) = stack.pop() {
+        if depth > 6 || !seen.insert(v) {
+            continue;
+        }
+        let Some(Def::Inst(b, k)) = defs.get(&v) else { continue };
+        let i = &p.blocks[*b].insts[*k];
+        if i.name() == "s_getpc_b64" {
+            return true;
+        }
+        if i.name().starts_with("global_load") {
+            continue;
+        }
+        stack.extend(i.reads.iter().filter(|(r, _)| !matches!(r, Reg::S(EXEC) | Reg::Scc)).map(|&(_, x)| (x, depth + 1)));
+    }
+    false
 }
 
 /// The registers instruction `i` reads as operands (sources, addresses, data).
@@ -958,6 +1014,8 @@ fn field_of(p: &Program, defs: &HashMap<Value, Def>, load: &ir::Inst) -> Result<
     let start = load.read(Reg::V(*reg)).ok_or("a load address without a value")?;
     let mut consts: Vec<u32> = Vec::new();
     let mut loaded = false;
+    // (a vertex's address: 12 bytes times its place in the node)
+    let mut twelve = false;
     let mut seen: HashSet<Value> = HashSet::new();
     let mut stack = vec![(start, 0u32)];
     while let Some((v, depth)) = stack.pop() {
@@ -982,6 +1040,9 @@ fn field_of(p: &Program, defs: &HashMap<Value, Def>, load: &ir::Inst) -> Result<
             Fields::Sop { src, .. } => src.iter().collect(),
             _ => Vec::new(),
         };
+        if name == "v_mul_u32_u24" && ops.iter().any(|o| constant(o) == Some(12)) {
+            twelve = true;
+        }
         let adds = matches!(
             name,
             "v_or_b32" | "s_or_b32" | "v_add_nc_u32" | "v_add_co_u32" | "s_add_u32" | "v_cndmask_b32" | "v_lshl_add_u32" | "v_lshl_or_b32"
@@ -1002,6 +1063,14 @@ fn field_of(p: &Program, defs: &HashMap<Value, Def>, load: &ir::Inst) -> Result<
         }
     }
     let has = |c: u32| consts.contains(&c);
+    // A triangle's vertex (three floats, under a base loaded from its
+    // instance), or a row of the instance's own transform (+0, +16, +32).
+    if load.name() == "global_load_dwordx3" && loaded && twelve {
+        return Ok(Cand::Vertex(0));
+    }
+    if load.name() == "global_load_dwordx4" && consts.iter().all(|&c| c == 16 || c == 32) {
+        return Ok(Cand::ObjectToWorld(consts.first().map_or(0, |&c| (c / 16) as u8)));
+    }
     Ok(if has(0x70) {
         Cand::InstanceIndex
     } else if loaded && (has(52) || has(56)) {
