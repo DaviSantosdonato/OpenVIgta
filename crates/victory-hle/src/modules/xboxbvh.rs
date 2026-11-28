@@ -351,6 +351,20 @@ extern "C" fn dropped(this: *mut c_void) {
     f(this)
 }
 
+/// Whether the console's builder does its own work (local; `VICTORY_BVH_CONSOLE=0`, a
+/// measurement: only our native structures are built, the console's stay as they were, and
+/// whatever still walks them walks those).
+fn console_builds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_BVH_CONSOLE").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::warn!("VICTORY_BVH_CONSOLE=0: the console's structure builder does nothing (a measurement)");
+        }
+        on
+    })
+}
+
 extern "C" fn build_batched(this: *mut c_void, list: *mut c_void, count: u32, descs: *const u8) {
     with(|c| {
         c.batched_calls += 1;
@@ -378,7 +392,9 @@ extern "C" fn build_batched(this: *mut c_void, list: *mut c_void, count: u32, de
     });
     // SAFETY: as above.
     let f: extern "C" fn(*mut c_void, *mut c_void, u32, *const u8) = unsafe { std::mem::transmute(original(2)) };
-    f(this, list, count, descs);
+    if console_builds() {
+        f(this, list, count, descs);
+    }
     if victory_gpu::native_rt::on() && !descs.is_null() {
         // SAFETY: the title's array of `count` items of 80 bytes.
         let builds = (0..count as usize).filter_map(|i| native_build(unsafe { &*(descs.add(i * ITEM) as *const BuildDesc) })).collect();
@@ -394,7 +410,9 @@ extern "C" fn copy(this: *mut c_void, list: *mut c_void, dst: u64, src: u64, mod
     victory_gpu::native_rt::copied(dst, src);
     // SAFETY: as above.
     let f: extern "C" fn(*mut c_void, *mut c_void, u64, u64, u32) = unsafe { std::mem::transmute(original(3)) };
-    f(this, list, dst, src, mode)
+    if console_builds() {
+        f(this, list, dst, src, mode)
+    }
 }
 
 extern "C" fn prebuild(this: *mut c_void, inputs: *const Inputs, stream: *const c_void, out: *mut Prebuild) {
@@ -430,7 +448,7 @@ extern "C" fn rehydrate_batched(this: *mut c_void, list: *mut c_void, count: u32
     });
     // SAFETY: as above.
     let f: extern "C" fn(*mut c_void, *mut c_void, u32, *const BuildDesc, *const u64) -> i32 = unsafe { std::mem::transmute(original(5)) };
-    let done = f(this, list, count, descs, sizes);
+    let done = if console_builds() { f(this, list, count, descs, sizes) } else { 0 };
     if victory_gpu::native_rt::on() && !descs.is_null() {
         // SAFETY: the title's array of `count` build descriptions.
         let builds = (0..count as usize).filter_map(|i| native_build(unsafe { &*descs.add(i) })).collect();

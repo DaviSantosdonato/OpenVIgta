@@ -4427,6 +4427,44 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
+/// Local diagnostics (`VICTORY_PLACED_TELL=1`): the copies at their place
+/// that refuse submissions are logged (`card_steps`), with the programs that
+/// declared the latest writes of their bytes.
+pub(crate) fn placed_tell() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_TELL"))
+}
+
+thread_local! {
+    /// The program of the dispatch or draw being prepared ([`placed_tell`]).
+    static WRITING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The program of the dispatch or draw being prepared on this thread.
+pub(crate) fn writing_program(hash: Option<String>) {
+    WRITING.with(|w| *w.borrow_mut() = hash);
+}
+
+/// The latest declared writes of title memory: (address, bytes, by whom).
+static WRITERS: Mutex<std::collections::VecDeque<(usize, usize, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn note_writer(at: usize, len: usize, who: String) {
+    let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if w.back().is_some_and(|b| b.0 == at && b.1 == len && b.2 == who) {
+        return;
+    }
+    w.push_back((at, len, who));
+    while w.len() > 200_000 {
+        w.pop_front();
+    }
+}
+
+/// Who declared the latest write of the byte at `at`.
+pub(super) fn who_wrote(at: usize) -> Option<String> {
+    let w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    w.iter().rev().find(|(a, n, _)| *a <= at && at < a + n).map(|x| format!("{} ({:#x}+{:#x})", x.2, x.0, x.1))
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
 /// lines that say what the title's CPU was given while it decided whether
 /// the camera is in a room. The values of the small read-backs
@@ -7758,6 +7796,10 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if placed_tell() {
+            let who = WRITING.with(|w| w.borrow().clone()).unwrap_or_else(|| "a shader".into());
+            note_writer(address, len, who);
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
@@ -7770,6 +7812,9 @@ impl HostList {
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+        if placed_tell() {
+            note_writer(dst as usize, rows.saturating_sub(1) * pitch + row, "a texture read back".into());
+        }
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 

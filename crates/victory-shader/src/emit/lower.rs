@@ -274,6 +274,9 @@ struct Lower<'a> {
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
+    /// Local, native ray tracing: each walk's ray query (allocated in the
+    /// entry block), by number.
+    queries: HashMap<u32, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
@@ -2002,6 +2005,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
+            queries: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
@@ -6106,7 +6110,7 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         if let Some(n) = &inst.native {
-            return self.native_trace(inst, n, b, i).map_err(|why| unsupported(offset, why));
+            return self.native(inst, n, b, i).map_err(|why| unsupported(offset, why));
         }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
@@ -6226,6 +6230,284 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Local, native ray tracing: a step of a ray query in place of a
+    /// traversal region ([`crate::traversal::Native`]).
+    fn native(&mut self, inst: &Inst, n: &crate::traversal::Native, b: usize, i: usize) -> Result<(), Why> {
+        use crate::traversal::{Cand, Native};
+        const NO_VALUE: Why = "a native step's operand without a value";
+        let scenes = RootType::Other(super::shader::USER_NATIVE_SCENES);
+        match n {
+            Native::Trace(t) => self.native_trace(inst, t, b, i),
+            Native::Find { base, scene, path } => {
+                let (d0, d1) = (self.native_int(inst, base[0])?, self.native_int(inst, base[1])?);
+                let word = self.host_word(scenes, 0, 0);
+                let none = self.s.m.i32(u32::MAX);
+                let usable = self.s.m.cmp(self.cur, pred::NE, word, none);
+                let outer = self.begin_guarded(Some(usable));
+                let (found, index) = self.s.native_scene_index(self.cur, word, d0, d1);
+                // Counted per wave: waves with the table, waves that found a scene.
+                let c = self.cur;
+                let first = self.s.wave_first(c);
+                let i32t = self.s.t.i32;
+                let found_n = self.s.m.cast(c, Cast::ZExt, found, i32t);
+                let counting = self.begin_guarded(Some(first));
+                let one = self.s.m.i32(1);
+                self.s.native_count(self.cur, word, 0, one);
+                self.s.native_count(self.cur, word, 1, found_n);
+                self.end_guarded(counting, &[]);
+                let (no, zero) = (self.s.m.bool(false), self.s.m.i32(0));
+                let out = self.end_guarded(outer, &[(found, no), (index, zero)]);
+                self.vals.insert(inst.write(Reg::Scc).ok_or(NO_VALUE)?, Val::Bit(out[0]));
+                self.vals.insert(inst.write(*scene).ok_or(NO_VALUE)?, Val::I32(out[1]));
+                let i32t = self.s.t.i32;
+                let on = self.s.m.cast(self.cur, Cast::ZExt, out[0], i32t);
+                self.vals.insert(inst.write(*path).ok_or(NO_VALUE)?, Val::I32(on));
+                Ok(())
+            }
+            Native::Begin { query, origin, direction, tmin, extent, scene, path, lanes } => {
+                let guard = self.guard(b, i)?;
+                let (tmin, extent) = (self.native_float(inst, *tmin)?, self.native_float(inst, *extent)?);
+                let ray = [
+                    self.native_float(inst, origin[0])?,
+                    self.native_float(inst, origin[1])?,
+                    self.native_float(inst, origin[2])?,
+                    tmin,
+                    self.native_float(inst, direction[0])?,
+                    self.native_float(inst, direction[1])?,
+                    self.native_float(inst, direction[2])?,
+                    extent,
+                ];
+                let mut active = guard.unwrap_or_else(|| self.s.m.bool(true));
+                if let Some(r) = lanes {
+                    let v = inst.read(*r).ok_or(NO_VALUE)?;
+                    let &m = self.x.st.masks.get(&v).ok_or(LANE_MASK)?;
+                    let bit = self.boolean(m, self.cur)?;
+                    active = self.s.m.bin(self.cur, Bin::And, active, bit);
+                }
+                let longer = self.s.m.cmp(self.cur, pred::OGT, extent, tmin);
+                active = self.s.m.bin(self.cur, Bin::And, active, longer);
+                // (where no structure was found there is no handle to make)
+                let on = self.i32_of(inst.read(*path).ok_or(NO_VALUE)?)?;
+                let zero = self.s.m.i32(0);
+                let found = self.s.m.cmp(self.cur, pred::NE, on, zero);
+                active = self.s.m.bin(self.cur, Bin::And, active, found);
+                let word = self.host_word(scenes, 0, 0);
+                let index = self.i32_of(inst.read(*scene).ok_or(NO_VALUE)?)?;
+                let q = self.native_query(*query);
+                let tracing = self.begin_guarded(Some(active));
+                let handle = self.s.native_scene_at(self.cur, word, index);
+                let (flags, mask) = (self.s.m.i32(query.flags), self.s.m.i32(0xFF));
+                self.s.trace_ray_inline(self.cur, q, handle, flags, mask, ray);
+                self.end_guarded(tracing, &[]);
+                // Counted per wave: lanes traced.
+                let c = self.cur;
+                let (first, traced) = (self.s.wave_first(c), self.s.wave_count(c, active));
+                let counting = self.begin_guarded(Some(first));
+                self.s.native_count(self.cur, word, 2, traced);
+                self.end_guarded(counting, &[]);
+                self.lane_bits_for(inst, active);
+                Ok(())
+            }
+            Native::Proceed { query } => {
+                let guard = self.guard(b, i)?;
+                let q = self.native_query(*query);
+                let at = self.begin_guarded(guard);
+                let more = self.s.ray_query_proceed(self.cur, q);
+                let no = self.s.m.bool(false);
+                let more = self.end_guarded(at, &[(more, no)])[0];
+                self.lane_bits_for(inst, more);
+                Ok(())
+            }
+            Native::Candidate { query, values } => {
+                let guard = self.guard(b, i)?;
+                let q = self.native_query(*query);
+                let mut olds = Vec::new();
+                for &(r, _) in values.iter().filter(|v| matches!(v.0, Reg::V(_))) {
+                    olds.push(match inst.read(r) {
+                        Some(v) => self.i32_of(v)?,
+                        None => self.s.m.i32(0),
+                    });
+                }
+                let at = self.begin_guarded(guard);
+                let c = self.cur;
+                let mut news = Vec::new();
+                let mut k = 0;
+                for &(r, what) in values {
+                    if !matches!(r, Reg::V(_)) {
+                        continue;
+                    }
+                    let x = match what {
+                        Cand::RayT => {
+                            let t = self.s.ray_query_candidate_t(c, q);
+                            let i32t = self.s.t.i32;
+                            self.s.m.cast(c, Cast::Bitcast, t, i32t)
+                        }
+                        Cand::InstanceId => self.s.ray_query_candidate(c, q, 202),
+                        Cand::HitGroup => self.s.ray_query_candidate(c, q, 214),
+                        Cand::GeometryIndex(shift) => {
+                            let g = self.s.ray_query_candidate(c, q, 203);
+                            let by = self.s.m.i32(u32::from(shift));
+                            self.s.m.bin(c, Bin::Shl, g, by)
+                        }
+                        Cand::Const(x) => self.s.m.i32(x),
+                    };
+                    news.push((x, olds[k]));
+                    k += 1;
+                }
+                let out = self.end_guarded(at, &news);
+                let mut k = 0;
+                for &(r, what) in values {
+                    let w = inst.write(r).ok_or(NO_VALUE)?;
+                    match (r, what) {
+                        (Reg::V(_), _) => {
+                            self.vals.insert(w, Val::I32(out[k]));
+                            k += 1;
+                        }
+                        (_, Cand::Const(x)) => {
+                            let x = self.s.m.i32(x);
+                            self.vals.insert(w, Val::I32(x));
+                        }
+                        _ => return Err("a candidate value for a scalar"),
+                    }
+                }
+                Ok(())
+            }
+            Native::Commit { query, accept, when } => {
+                let guard = self.guard(b, i)?;
+                let q = self.native_query(*query);
+                let x = self.i32_of(inst.read(*accept).ok_or(NO_VALUE)?)?;
+                let w = self.s.m.i32(*when);
+                let mut yes = self.s.m.cmp(self.cur, pred::EQ, x, w);
+                if let Some(g) = guard {
+                    yes = self.s.m.bin(self.cur, Bin::And, yes, g);
+                }
+                let at = self.begin_guarded(Some(yes));
+                self.s.ray_query_commit(self.cur, q);
+                self.end_guarded(at, &[]);
+                Ok(())
+            }
+            Native::End { query, traced, hits, distance, all_hit } => {
+                let guard = self.guard(b, i)?;
+                let v = inst.read(*traced).ok_or(NO_VALUE)?;
+                let &m = self.x.st.masks.get(&v).ok_or(LANE_MASK)?;
+                let mut cond = self.boolean(m, self.cur)?;
+                if let Some(g) = guard {
+                    cond = self.s.m.bin(self.cur, Bin::And, cond, g);
+                }
+                let mut olds = Vec::new();
+                for &r in hits.iter().chain(distance) {
+                    olds.push(self.i32_of(inst.read(r).ok_or(NO_VALUE)?)?);
+                }
+                let q = self.native_query(*query);
+                let word = self.host_word(scenes, 0, 0);
+                let at = self.begin_guarded(Some(cond));
+                let c = self.cur;
+                let status = self.s.ray_query_committed_status(c, q);
+                let t = self.s.ray_query_committed_t(c, q);
+                let one = self.s.m.i32(1);
+                let mut yes = self.s.m.cmp(c, pred::EQ, status, one);
+                if *all_hit {
+                    yes = self.s.m.bool(true);
+                }
+                let mut news = Vec::new();
+                let one = self.s.m.i32(1);
+                for &old in &olds[..hits.len()] {
+                    news.push((self.s.m.select(c, yes, one, old), old));
+                }
+                if distance.is_some() {
+                    let i32t = self.s.t.i32;
+                    let bits = self.s.m.cast(c, Cast::Bitcast, t, i32t);
+                    let old = olds[hits.len()];
+                    news.push((self.s.m.select(c, yes, bits, old), old));
+                }
+                // Counted per wave: lanes that hit.
+                let (first, lanes_hit) = (self.s.wave_first(c), self.s.wave_count(c, yes));
+                let counting = self.begin_guarded(Some(first));
+                self.s.native_count(self.cur, word, 3, lanes_hit);
+                self.end_guarded(counting, &[]);
+                let out = self.end_guarded(at, &news);
+                for (&r, &x) in hits.iter().chain(distance).zip(&out) {
+                    let w = inst.write(r).ok_or(NO_VALUE)?;
+                    self.vals.insert(w, Val::I32(x));
+                }
+                Ok(())
+            }
+            Native::Committed { query, what, path, keep } => {
+                // The console's read (the region's path), then the query's
+                // value where the walk was native.
+                let w = inst.writes.iter().find(|w| matches!(w.0, Reg::V(_))).map(|w| w.1).ok_or(NO_VALUE)?;
+                let read = if *keep {
+                    self.flat(inst, b, i)?;
+                    self.i32_of(w)?
+                } else {
+                    self.s.m.i32(0)
+                };
+                let on = self.i32_of(inst.read(*path).ok_or(NO_VALUE)?)?;
+                let zero = self.s.m.i32(0);
+                let mut native = self.s.m.cmp(self.cur, pred::NE, on, zero);
+                if let Some(g) = self.guard(b, i)? {
+                    native = self.s.m.bin(self.cur, Bin::And, native, g);
+                }
+                let q = self.native_query(*query);
+                let at = self.begin_guarded(Some(native));
+                let c = self.cur;
+                let x = match *what {
+                    Cand::InstanceId => self.s.ray_query_candidate(c, q, 208),
+                    Cand::HitGroup => self.s.ray_query_candidate(c, q, 215),
+                    Cand::GeometryIndex(shift) => {
+                        let g = self.s.ray_query_candidate(c, q, 209);
+                        let by = self.s.m.i32(u32::from(shift));
+                        self.s.m.bin(c, Bin::Shl, g, by)
+                    }
+                    Cand::Const(x) => self.s.m.i32(x),
+                    Cand::RayT => return Err("a committed distance read"),
+                };
+                let x = self.end_guarded(at, &[(x, read)])[0];
+                self.vals.insert(w, Val::I32(x));
+                Ok(())
+            }
+            Native::Value(x) => {
+                let x = self.s.m.i32(*x);
+                for &(_, w) in &inst.writes {
+                    self.vals.insert(w, Val::I32(x));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Walk `query`'s ray query, made in the entry block the first time.
+    fn native_query(&mut self, query: crate::traversal::Query) -> V {
+        if let Some(&q) = self.queries.get(&query.id) {
+            return q;
+        }
+        let q = self.s.ray_query(self.s.entry, query.flags);
+        self.queries.insert(query.id, q);
+        q
+    }
+
+    /// A native step's operand as an integer.
+    fn native_int(&mut self, inst: &Inst, x: crate::traversal::Src) -> Result<V, Why> {
+        match x {
+            crate::traversal::Src::Const(c) => Ok(self.s.m.i32(c)),
+            crate::traversal::Src::Reg(r) => {
+                let v = inst.read(r).ok_or("a native step's operand without a value")?;
+                self.i32_of(v)
+            }
+        }
+    }
+
+    /// A native step's operand as a float.
+    fn native_float(&mut self, inst: &Inst, x: crate::traversal::Src) -> Result<V, Why> {
+        match x {
+            crate::traversal::Src::Const(c) => Ok(self.s.m.f32(c)),
+            crate::traversal::Src::Reg(r) => {
+                let v = inst.read(r).ok_or("a native step's operand without a value")?;
+                self.float_of(v)
+            }
+        }
+    }
+
     /// Local, native ray tracing (phase 2.4): a ray query in place of a
     /// traversal region ([`crate::traversal`]). Where the bound view heap
     /// holds the host's structure for the descriptor's address, each lane
@@ -6278,7 +6560,7 @@ impl<'a> Lower<'a> {
         let positive = self.s.m.cmp(self.cur, pred::OGT, extent, zero);
         active = self.s.m.bin(self.cur, Bin::And, active, positive);
         let mut olds = Vec::new();
-        for r in n.hit.map(|h| h.0).into_iter().chain(n.distance) {
+        for &r in n.hits.iter().chain(&n.distance) {
             let v = inst.read(r).ok_or(NO_VALUE)?;
             olds.push(self.i32_of(v)?);
         }
@@ -6316,15 +6598,14 @@ impl<'a> Lower<'a> {
             hit = self.s.m.bool(true);
         }
         let mut news = Vec::new();
-        let mut k = 0;
-        if let Some((_, value)) = n.hit {
-            let x = self.s.m.i32(value);
-            news.push((self.s.m.select(c, hit, x, olds[k]), olds[k]));
-            k += 1;
+        let one = self.s.m.i32(1);
+        for &old in &olds[..n.hits.len()] {
+            news.push((self.s.m.select(c, hit, one, old), old));
         }
         if n.distance.is_some() {
             let bits = self.s.m.cast(c, Cast::Bitcast, t, i32t);
-            news.push((self.s.m.select(c, hit, bits, olds[k]), olds[k]));
+            let old = olds[n.hits.len()];
+            news.push((self.s.m.select(c, hit, bits, old), old));
         }
         // (and the lanes that hit)
         let (first, hits) = (self.s.wave_first(c), self.s.wave_count(c, hit));
@@ -6338,7 +6619,10 @@ impl<'a> Lower<'a> {
         let out = self.end_guarded(outer, &both);
         let scc = inst.write(Reg::Scc).ok_or(NO_VALUE)?;
         self.vals.insert(scc, Val::Bit(out[0]));
-        for (r, &x) in n.hit.map(|h| h.0).into_iter().chain(n.distance).zip(&out[1..]) {
+        let i32t = self.s.t.i32;
+        let on = self.s.m.cast(self.cur, Cast::ZExt, out[0], i32t);
+        self.vals.insert(inst.write(n.path).ok_or(NO_VALUE)?, Val::I32(on));
+        for (&r, &x) in n.hits.iter().chain(&n.distance).zip(&out[1..]) {
             let w = inst.write(r).ok_or(NO_VALUE)?;
             self.vals.insert(w, Val::I32(x));
         }

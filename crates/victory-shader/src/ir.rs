@@ -108,9 +108,9 @@ pub struct Inst {
     pub reads: Vec<(Reg, Value)>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
-    /// Local, native ray tracing: this is no console instruction but a host
-    /// ray query in place of a traversal loop ([`crate::traversal`]).
-    pub native: Option<Box<crate::traversal::NativeTrace>>,
+    /// Local, native ray tracing: this is no console instruction but a step
+    /// of a host ray query in place of a traversal loop ([`crate::traversal`]).
+    pub native: Option<Box<crate::traversal::Native>>,
 }
 
 impl Inst {
@@ -750,11 +750,27 @@ pub(crate) fn enter_through(
     insts: Vec<Inst>,
     taken: usize,
 ) -> Result<Program, ShaderError> {
+    let front = Block {
+        offset: p.blocks[header].offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts,
+        exit: Exit::Branch { taken, not_taken: header },
+    };
+    splice(p, header, entries, p.blocks.len(), vec![front])
+}
+
+/// `p` with the blocks `new` after its own (the first of them is block
+/// `p.blocks.len()`), and the edges from `entries` to `header` going to block
+/// `front` instead (local, native ray tracing). Registers are named again.
+pub(crate) fn splice(
+    p: &Program,
+    header: usize,
+    entries: &[usize],
+    front: usize,
+    new: Vec<Block>,
+) -> Result<Program, ShaderError> {
     let mut blocks = p.blocks.clone();
-    for block in &mut blocks {
-        block.phis.clear();
-    }
-    let front = blocks.len();
     for &q in entries {
         match &mut blocks[q].exit {
             Exit::Jump(t) if *t == header => *t = front,
@@ -769,16 +785,58 @@ pub(crate) fn enter_through(
             _ => return Err(ShaderError::Malformed("a loop entry that does not enter it")),
         }
     }
-    blocks.push(Block {
-        offset: blocks[header].offset,
-        preds: Vec::new(),
-        phis: Vec::new(),
-        insts,
-        exit: Exit::Branch { taken, not_taken: header },
-    });
+    blocks.extend(new);
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    prune(&mut blocks);
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
     Ok(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// `p` with the loop at `header` entered from `entries` through a block of
+/// `insts` that goes on to `to` instead (local, native ray tracing, without
+/// the console's walk): the loop and what only it reaches are left out.
+pub(crate) fn enter_instead(p: &Program, header: usize, entries: &[usize], insts: Vec<Inst>, to: usize) -> Result<Program, ShaderError> {
+    let front = Block { offset: p.blocks[header].offset, preds: Vec::new(), phis: Vec::new(), insts, exit: Exit::Jump(to) };
+    splice(p, header, entries, p.blocks.len(), vec![front])
+}
+
+/// The blocks no way from the entry reaches left out, the others' exits
+/// renumbered.
+fn prune(blocks: &mut Vec<Block>) {
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = vec![0];
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        stack.extend(blocks[b].exit.successors());
+    }
+    if seen.iter().all(|s| *s) {
+        return;
+    }
+    let mut at = vec![usize::MAX; blocks.len()];
+    let mut n = 0;
+    for (b, s) in seen.iter().enumerate() {
+        if *s {
+            at[b] = n;
+            n += 1;
+        }
+    }
+    let old = std::mem::take(blocks);
+    for (b, mut block) in old.into_iter().enumerate() {
+        if !seen[b] {
+            continue;
+        }
+        block.exit = match block.exit {
+            Exit::Jump(t) => Exit::Jump(at[t]),
+            Exit::Branch { taken, not_taken } => Exit::Branch { taken: at[taken], not_taken: at[not_taken] },
+            e => e,
+        };
+        blocks.push(block);
+    }
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that

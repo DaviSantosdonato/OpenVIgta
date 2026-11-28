@@ -491,6 +491,23 @@ impl Shader {
     /// after it. Gives whether one was found and its handle (scene 0's if
     /// none).
     pub fn native_scene(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
+        let (found, index) = self.native_scene_index(block, base, d0, d1);
+        let scene = self.native_scene_at(block, base, index);
+        (found, scene)
+    }
+
+    /// The scene of number `index` in the slots after the lookup table at
+    /// `base` ([`Shader::native_scene`]).
+    pub fn native_scene_at(&mut self, block: usize, base: V, index: V) -> V {
+        let one = self.m.i32(1);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, base, one);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, at, index);
+        self.scene_handle(block, at, false)
+    }
+
+    /// [`Shader::native_scene`]'s lookup: whether one was found, and its
+    /// number (0 if none).
+    pub fn native_scene_index(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
         use super::bitcode::{Bin, Cast, pred};
         let i32t = self.t.i32;
         let table = self.heap_handle_at(block, base, false, false, (11, 0), true);
@@ -532,11 +549,7 @@ impl Shader {
             index = self.m.select(block, take, n, index);
             found = self.m.bin(block, Bin::Or, found, take);
         }
-        let one = self.m.i32(1);
-        let at = self.m.bin(block, Bin::Add, base, one);
-        let at = self.m.bin(block, Bin::Add, at, index);
-        let scene = self.scene_handle(block, at, false);
-        (found, scene)
+        (found, index)
     }
 
     /// Adds `value` to counter `dword` of the native traces' counters (a
@@ -593,6 +606,25 @@ impl Shader {
     pub fn ray_query_committed_status(&mut self, block: usize, query: V) -> V {
         let i32t = self.t.i32;
         self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query])
+    }
+
+    /// A candidate's value of a ray query: `CandidateInstanceID()` (202),
+    /// `CandidateGeometryIndex()` (203), `CandidateInstanceContributionToHitGroupIndex()` (214).
+    pub fn ray_query_candidate(&mut self, block: usize, query: V, op: u32) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[query])
+    }
+
+    /// `CandidateTriangleRayT()`.
+    pub fn ray_query_candidate_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[query])
+    }
+
+    /// `CommitNonOpaqueTriangleHit()`.
+    pub fn ray_query_commit(&mut self, block: usize, query: V) {
+        let void = self.t.void;
+        self.op(block, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
     }
 
     /// `CommittedRayT()`.

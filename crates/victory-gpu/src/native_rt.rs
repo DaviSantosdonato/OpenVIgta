@@ -376,6 +376,16 @@ fn say() {
     );
 }
 
+/// Local diagnostics: the title structure that starts nearest at or below
+/// `addr` (within 64 MiB): its address, `addr`'s offset in it, and whether it
+/// is a top-level one.
+pub(crate) fn near_structure(addr: u64) -> Option<(u64, u64, bool)> {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.as_ref()?;
+    let dest = state.structures.keys().chain(state.aliases.keys()).copied().filter(|&d| d <= addr && addr - d < 64 << 20).max()?;
+    Some((dest, addr - dest, state.titles.contains(&dest)))
+}
+
 /// The title's structure copy `dst` (compaction) is `src`'s.
 pub fn copied(dst: u64, src: u64) {
     if !on() || dst == src {
@@ -510,6 +520,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
         return false;
     };
     const PERFORM_UPDATE: u32 = 0x20;
+    let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&host.list, "our native structure builds")).flatten();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
     let mut recorded = false;
@@ -637,6 +648,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
         copy_counters(state, &list);
     }
     drop(guard);
+    crate::pipe_times::end(&host.list, stamp);
     say();
     recorded
 }

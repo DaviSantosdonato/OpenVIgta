@@ -93,6 +93,8 @@ pub mod streamline;
 /// Native ray-tracing builds (local, `VICTORY_BVH_NATIVE=1`).
 #[cfg(windows)]
 pub mod native_rt;
+#[cfg(windows)]
+mod pipe_times;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

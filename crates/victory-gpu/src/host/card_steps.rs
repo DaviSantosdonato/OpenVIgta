@@ -179,6 +179,64 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
     moved
 }
 
+/// Local diagnostics (`VICTORY_PLACED_TELL=1`): at most once a second, the copies at their place
+/// of a submission refused for one, where their bytes are (in a ray-tracing structure of the
+/// title's or not) and the steps that read or write what they write.
+fn tell_placed(runs: &[&HostList], written: &[(usize, usize)], why: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_TELL")) {
+        return;
+    }
+    static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        *said = Some(std::time::Instant::now());
+    }
+    let (does, _) = does_of(written, runs);
+    let place = |a: usize| match crate::native_rt::near_structure(a as u64) {
+        Some((d, off, top)) => format!("{a:#x} ({} structure {d:#x} +{off:#x})", if top { "top" } else { "bottom" }),
+        None => format!("{a:#x}"),
+    };
+    let in_air = |a: usize, n: usize| if touches(written, a, a + n) { " (flights write it)" } else { "" };
+    let mut lines = Vec::new();
+    for (p, d) in does.iter().enumerate() {
+        let Does::Placed { dst, src, len } = *d else { continue };
+        let to = (dst, dst + len);
+        let mut by = Vec::new();
+        for (i, r) in does.iter().enumerate() {
+            let kind = match *r {
+                Does::Copy { dst: d2, src: s2, len: n, .. } if meet((s2, s2 + n), to) || meet((d2, d2 + n), to) => format!("copy {n} B {s2:#x} -> {d2:#x}"),
+                Does::Fill { src: s2, len: n, .. } if meet((s2, s2 + n), to) => format!("fill of {n} B from {s2:#x}"),
+                Does::Read { from, to: e, .. } if meet((from, e), to) => format!("read {from:#x}..{e:#x}"),
+                Does::Refresh { from, to: e, .. } if meet((from, e), to) => format!("refresh {from:#x}..{e:#x}"),
+                _ => continue,
+            };
+            by.push(format!("{}{kind}", if i < p { "before: " } else { "" }));
+            if by.len() >= 4 {
+                break;
+            }
+        }
+        let by_whom = |a: usize| super::who_wrote(a).map_or(String::new(), |w| format!(" written by {w}"));
+        lines.push(format!(
+            "copy {len} B {}{}{} -> {}{}{}; in its way: {}",
+            place(src),
+            in_air(src, len),
+            by_whom(src),
+            place(dst),
+            in_air(dst, len),
+            by_whom(dst),
+            if by.is_empty() { "nothing found".to_string() } else { by.join("; ") }
+        ));
+        if lines.len() >= 4 {
+            break;
+        }
+    }
+    tracing::info!(why, lists = runs.len(), "copies at their place in a refused submission: {}", lines.join(" | "));
+}
+
 /// Why a submission whose fills read where a copy at its place does ([`read_behind_placed`]) is
 /// refused all the same.
 const PLACED_READER: &str = "a step other than a fill done on the card reads what a copy at its place writes";
@@ -785,6 +843,9 @@ impl Host {
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
                 count_refusal(why);
+                if why == PLACED_READER || why == BEHIND_PLACED {
+                    tell_placed(runs, &written, why);
+                }
                 #[cfg(feature = "diagnostics")]
                 refused(why);
                 let _ = why;

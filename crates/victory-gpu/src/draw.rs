@@ -1780,6 +1780,9 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::host::placed_tell() {
+            crate::host::writing_program(crate::pipeline::first_hash(self.pipeline as This));
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -3709,6 +3712,9 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        if crate::host::placed_tell() {
+            crate::host::writing_program(crate::pipeline::first_hash(self.pipeline as This));
+        }
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -3777,8 +3783,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&list.list, &crate::pipeline::label(self.pipeline as This))).flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::pipe_times::end(&list.list, stamp);
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4859,11 +4867,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&list.list, &crate::pipeline::label(self.pipeline as This))).flatten();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::pipe_times::end(&list.list, stamp);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5045,11 +5055,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&list.list, &crate::pipeline::label(self.pipeline as This))).flatten();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::pipe_times::end(&list.list, stamp);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5394,6 +5406,9 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
+                let stamp = crate::pipe_times::on()
+                    .then(|| crate::pipe_times::begin(&list.list, &format!("indirect {}", crate::pipeline::label(self.pipeline as This))))
+                    .flatten();
                 unsafe {
                     list.list.ExecuteIndirect(
                         &signature,
@@ -5404,6 +5419,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                crate::pipe_times::end(&list.list, stamp);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
