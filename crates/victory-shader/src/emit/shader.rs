@@ -113,6 +113,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Inline ray tracing (`RaytracingTier1_1`): a ray query (local, native
+    /// ray tracing).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -463,6 +466,49 @@ impl Shader {
             216,
             &[h, p],
         )
+    }
+
+    /// A ray-tracing structure in the view heap at `index`
+    /// (`RaytracingAccelerationStructure`, resource kind 16; local, native
+    /// ray tracing).
+    pub fn scene_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
+    }
+
+    /// A ray query (`RayQuery<flags>`): its handle. Declares inline ray
+    /// tracing.
+    pub fn ray_query(&mut self, block: usize, flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_1_1;
+        let f = self.m.i32(flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[f])
+    }
+
+    /// `TraceRayInline` of ray query `query` into `scene` (a [`Shader::scene_handle`]):
+    /// `ray` is origin x y z, t min, direction x y z, t max.
+    pub fn trace_ray_inline(&mut self, block: usize, query: V, scene: V, flags: V, mask: V, ray: [V; 8]) {
+        let mut args = vec![query, scene, flags, mask];
+        args.extend(ray);
+        let void = self.t.void;
+        self.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+    }
+
+    /// `Proceed()`: whether a candidate is to be looked at.
+    pub fn ray_query_proceed(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[query])
+    }
+
+    /// `CommittedStatus()`: 0 nothing, 1 a triangle, 2 a procedural primitive.
+    pub fn ray_query_committed_status(&mut self, block: usize, query: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query])
+    }
+
+    /// `CommittedRayT()`.
+    pub fn ray_query_committed_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query])
     }
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
@@ -918,6 +964,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAYTRACING_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
