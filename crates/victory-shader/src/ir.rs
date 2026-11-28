@@ -108,6 +108,9 @@ pub struct Inst {
     pub reads: Vec<(Reg, Value)>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
+    /// Local, native ray tracing: this is no console instruction but a host
+    /// ray query in place of a traversal loop ([`crate::traversal`]).
+    pub native: Option<Box<crate::traversal::NativeTrace>>,
 }
 
 impl Inst {
@@ -223,6 +226,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 fields,
                 reads: unset(reads),
                 writes: unset(writes),
+                native: None,
             });
         }
     }
@@ -716,6 +720,62 @@ pub(crate) fn thread_edges(
         }
         blocks.push(copy);
     }
+    link(&mut blocks);
+    split_irreducible(&mut blocks)?;
+    Ok(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// One console instruction of one dword (`word`), as if at `offset`, with
+/// its registers unnamed until a [`rename`] (local, native ray tracing).
+pub(crate) fn single(word: u32, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, ShaderError> {
+    // (with an s_endpgm after it, for a branch's target)
+    let code: Vec<u8> = [word, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut machine = gfx10::decode(&code)?.into_iter().next().ok_or(ShaderError::Malformed("no instruction"))?;
+    machine.offset = offset;
+    let name = machine.name().ok_or(ShaderError::Malformed("an unknown opcode"))?;
+    let fields = machine.fields(wave64);
+    let (reads, writes) = effects(&machine, &fields, name, 1 + u8::from(wave64), vgprs)?.unwrap_or_default();
+    let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
+    Ok(Inst { machine, fields, reads: unset(reads), writes: unset(writes), native: None })
+}
+
+/// `p` with a block of `insts` in front of the loop at `header` (local,
+/// native ray tracing): the loop's entries from `entries` go to it, and it
+/// branches on its last instruction (`s_cbranch_scc1`) to `taken`, or else
+/// into the loop. Registers are named again.
+pub(crate) fn enter_through(
+    p: &Program,
+    header: usize,
+    entries: &[usize],
+    insts: Vec<Inst>,
+    taken: usize,
+) -> Result<Program, ShaderError> {
+    let mut blocks = p.blocks.clone();
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    let front = blocks.len();
+    for &q in entries {
+        match &mut blocks[q].exit {
+            Exit::Jump(t) if *t == header => *t = front,
+            Exit::Branch { taken, not_taken } => {
+                if *taken == header {
+                    *taken = front;
+                }
+                if *not_taken == header {
+                    *not_taken = front;
+                }
+            }
+            _ => return Err(ShaderError::Malformed("a loop entry that does not enter it")),
+        }
+    }
+    blocks.push(Block {
+        offset: blocks[header].offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts,
+        exit: Exit::Branch { taken, not_taken: header },
+    });
     link(&mut blocks);
     split_irreducible(&mut blocks)?;
     Ok(rename(blocks, p.wave64, p.vgprs))

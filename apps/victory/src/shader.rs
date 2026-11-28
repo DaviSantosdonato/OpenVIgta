@@ -172,6 +172,17 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );
                                     }
+                                    // Local: the traversal regions
+                                    // (VICTORY_TRAVERSAL_REPORT=1).
+                                    if disasm
+                                        && std::env::var_os("VICTORY_TRAVERSAL_REPORT").is_some_and(|v| v == "1")
+                                        && insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+                                    {
+                                        match victory_shader::ir::build(&n.code, n.wave64, n.vgprs) {
+                                            Ok(p) => listing.extend(victory_shader::traversal::report(&p)),
+                                            Err(e) => listing.push(format!("    traversal regions: no IR ({e})")),
+                                        }
+                                    }
                                 }
                                 Err(e) => {
                                     let reason = match e {

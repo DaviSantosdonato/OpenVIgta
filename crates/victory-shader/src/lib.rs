@@ -17,6 +17,8 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+/// Local, native ray tracing: traversal regions (phase 2.3).
+pub mod traversal;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

@@ -131,9 +131,26 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // Local, native ray tracing: the traversal loops of the programs it
+    // knows by hash become ray queries (`VICTORY_RT_NATIVE_TRACE`); only
+    // those programs' cache entries depend on it.
+    let hash = blake3::hash(container).to_hex();
+    let name = &hash[..16];
+    let translate = |c: &[u8]| {
+        let (shader, notes) = victory_shader::traversal::with_shader(name, || victory_shader::emit::translate(c));
+        for note in notes {
+            tracing::info!("{note}");
+        }
+        shader.map_err(|e| e.to_string())
+    };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let mut fingerprint = build();
+            if let Some(extra) = victory_shader::traversal::translation_key(name) {
+                fingerprint = *blake3::Hasher::new().update(&fingerprint).update(&extra).finalize().as_bytes();
+            }
+            cached(cache, &fingerprint, container, translate)
+        }
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.

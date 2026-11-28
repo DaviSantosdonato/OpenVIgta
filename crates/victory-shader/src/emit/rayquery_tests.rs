@@ -95,7 +95,7 @@ fn a_ray_query_hits_and_misses_on_the_card() {
         return;
     };
     let (root, pso) = host.compute_pipeline(&shader).expect("the pipeline");
-    let mut run = |triangle: [f32; 9]| {
+    let run = |triangle: [f32; 9]| {
         let scene = [triangle];
         let views = [View::Scene(&scene), View::RawUav(4)];
         let out = host
@@ -171,7 +171,7 @@ fn the_native_scene_lookup_picks_by_title_range_on_the_card() {
     table[8..12].copy_from_slice(&[0x2000, 1, 0x2010, 1]);
     let in_path = [[-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0f32]];
     let beside = [[5.0, 5.0, 0.0, 6.0, 5.0, 0.0, 5.0, 6.0, 0.0f32]];
-    let mut run = |d0: u32, d1: u32| {
+    let run = |d0: u32, d1: u32| {
         let shader = lookup_program(d0, d1);
         let (root, pso) = host.compute_pipeline(&shader).expect("the pipeline");
         let views = [View::Buffer { data: &table, stride: Stride::Raw }, View::Scene(&in_path), View::Scene(&beside), View::RawUav(4)];

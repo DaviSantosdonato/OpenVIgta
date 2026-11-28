@@ -504,13 +504,26 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     let p = crate::spill::build(&native)?;
+    // Local, native ray tracing: its traversal loops as ray queries, where
+    // that translates; the console's loops otherwise.
+    if let Some(q) = crate::traversal::replaced(&p) {
+        match translate_program(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => crate::traversal::note(format!("native trace: the program did not translate so ({e}); the console's walk kept")),
+        }
+    }
+    translate_program(&c, &native, &p)
+}
+
+/// [`translate_plain`] of the program `p` of `native`.
+fn translate_program(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// Emits a program whose earlier stages already ran ([`emit_once`]). A wave64 compute program

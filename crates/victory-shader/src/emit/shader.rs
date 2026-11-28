@@ -478,8 +478,6 @@ impl Shader {
     /// A ray-tracing structure in the view heap at `index`
     /// (`RaytracingAccelerationStructure`, resource kind 16; local, native
     /// ray tracing).
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn scene_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
         self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
     }
@@ -492,8 +490,6 @@ impl Shader {
     /// low dword, high byte, from byte 16), whose scenes are in the slots
     /// after it. Gives whether one was found and its handle (scene 0's if
     /// none).
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn native_scene(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
         use super::bitcode::{Bin, Cast, pred};
         let i32t = self.t.i32;
@@ -545,8 +541,6 @@ impl Shader {
 
     /// A ray query (`RayQuery<flags>`): its handle. Declares inline ray
     /// tracing.
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query(&mut self, block: usize, flags: u32) -> V {
         self.flags |= flags::RAYTRACING_1_1;
         let f = self.m.i32(flags);
@@ -556,8 +550,6 @@ impl Shader {
 
     /// `TraceRayInline` of ray query `query` into `scene` (a [`Shader::scene_handle`]):
     /// `ray` is origin x y z, t min, direction x y z, t max.
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn trace_ray_inline(&mut self, block: usize, query: V, scene: V, flags: V, mask: V, ray: [V; 8]) {
         let mut args = vec![query, scene, flags, mask];
         args.extend(ray);
@@ -566,24 +558,18 @@ impl Shader {
     }
 
     /// `Proceed()`: whether a candidate is to be looked at.
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query_proceed(&mut self, block: usize, query: V) -> V {
         let i1 = self.t.i1;
         self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[query])
     }
 
     /// `CommittedStatus()`: 0 nothing, 1 a triangle, 2 a procedural primitive.
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query_committed_status(&mut self, block: usize, query: V) -> V {
         let i32t = self.t.i32;
         self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query])
     }
 
     /// `CommittedRayT()`.
-    // (Used by the tests until the traversal regions are replaced, 2.4.)
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query_committed_t(&mut self, block: usize, query: V) -> V {
         let f32t = self.t.f32;
         self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query])

@@ -6105,6 +6105,9 @@ impl<'a> Lower<'a> {
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
+        if let Some(n) = &inst.native {
+            return self.native_trace(inst, n, b, i).map_err(|why| unsupported(offset, why));
+        }
         let name = inst.name();
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
@@ -6221,6 +6224,109 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Local, native ray tracing (phase 2.4): a ray query in place of a
+    /// traversal region ([`crate::traversal`]). Where the bound view heap
+    /// holds the host's structure for the descriptor's address, each lane
+    /// that traces (its guard, the lane mask, a positive extent) traces its
+    /// ray there; SCC says whether there was one (the region is skipped).
+    fn native_trace(&mut self, inst: &Inst, n: &crate::traversal::NativeTrace, b: usize, i: usize) -> Result<(), Why> {
+        use crate::traversal::Src;
+        const NO_VALUE: Why = "a native trace operand without a value";
+        let float = |s: &mut Self, x: Src| -> Result<V, Why> {
+            match x {
+                Src::Const(c) => Ok(s.s.m.f32(c)),
+                Src::Reg(r) => {
+                    let v = inst.read(r).ok_or(NO_VALUE)?;
+                    s.float_of(v)
+                }
+            }
+        };
+        let int = |s: &mut Self, x: Src| -> Result<V, Why> {
+            match x {
+                Src::Const(c) => Ok(s.s.m.i32(c)),
+                Src::Reg(r) => {
+                    let v = inst.read(r).ok_or(NO_VALUE)?;
+                    s.i32_of(v)
+                }
+            }
+        };
+        let guard = self.guard(b, i)?;
+        let zero = self.s.m.f32(0);
+        let extent = float(self, n.extent)?;
+        let [ox, oy, oz] = n.origin;
+        let [dx, dy, dz] = n.direction;
+        let ray = [
+            float(self, ox)?,
+            float(self, oy)?,
+            float(self, oz)?,
+            zero,
+            float(self, dx)?,
+            float(self, dy)?,
+            float(self, dz)?,
+            extent,
+        ];
+        let (d0, d1) = (int(self, n.base[0])?, int(self, n.base[1])?);
+        let mut active = guard.unwrap_or_else(|| self.s.m.bool(true));
+        if let Some(r) = n.lanes {
+            let v = inst.read(r).ok_or(NO_VALUE)?;
+            let &m = self.x.st.masks.get(&v).ok_or(LANE_MASK)?;
+            let bit = self.boolean(m, self.cur)?;
+            active = self.s.m.bin(self.cur, Bin::And, active, bit);
+        }
+        let positive = self.s.m.cmp(self.cur, pred::OGT, extent, zero);
+        active = self.s.m.bin(self.cur, Bin::And, active, positive);
+        let mut olds = Vec::new();
+        for r in n.hit.map(|h| h.0).into_iter().chain(n.distance) {
+            let v = inst.read(r).ok_or(NO_VALUE)?;
+            olds.push(self.i32_of(v)?);
+        }
+        // (one query object for the program, made where every path passes)
+        let query = self.s.ray_query(self.s.entry, n.flags);
+        let base = self.host_word(RootType::Other(super::shader::USER_NATIVE_SCENES), 0, 0);
+        let none = self.s.m.i32(u32::MAX);
+        let usable = self.s.m.cmp(self.cur, pred::NE, base, none);
+        let outer = self.begin_guarded(Some(usable));
+        let (found, scene) = self.s.native_scene(self.cur, base, d0, d1);
+        let tracing = self.s.m.bin(self.cur, Bin::And, found, active);
+        let inner = self.begin_guarded(Some(tracing));
+        let c = self.cur;
+        let (flags, mask) = (self.s.m.i32(n.flags), self.s.m.i32(0xFF));
+        self.s.trace_ray_inline(c, query, scene, flags, mask, ray);
+        // Opaque and ending at the first hit: one step commits it.
+        self.s.ray_query_proceed(c, query);
+        let status = self.s.ray_query_committed_status(c, query);
+        let t = self.s.ray_query_committed_t(c, query);
+        let one = self.s.m.i32(1);
+        let mut hit = self.s.m.cmp(c, pred::EQ, status, one);
+        if n.all_hit {
+            hit = self.s.m.bool(true);
+        }
+        let mut news = Vec::new();
+        let mut k = 0;
+        if let Some((_, value)) = n.hit {
+            let x = self.s.m.i32(value);
+            news.push((self.s.m.select(c, hit, x, olds[k]), olds[k]));
+            k += 1;
+        }
+        if n.distance.is_some() {
+            let i32t = self.s.t.i32;
+            let bits = self.s.m.cast(c, Cast::Bitcast, t, i32t);
+            news.push((self.s.m.select(c, hit, bits, olds[k]), olds[k]));
+        }
+        let traced = self.end_guarded(inner, &news);
+        let no = self.s.m.bool(false);
+        let mut both = vec![(found, no)];
+        both.extend(traced.iter().zip(&olds).map(|(&x, &old)| (x, old)));
+        let out = self.end_guarded(outer, &both);
+        let scc = inst.write(Reg::Scc).ok_or(NO_VALUE)?;
+        self.vals.insert(scc, Val::Bit(out[0]));
+        for (r, &x) in n.hit.map(|h| h.0).into_iter().chain(n.distance).zip(&out[1..]) {
+            let w = inst.write(r).ok_or(NO_VALUE)?;
+            self.vals.insert(w, Val::I32(x));
+        }
+        Ok(())
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.
