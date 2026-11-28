@@ -45,6 +45,8 @@ pub enum Native {
         direction: [Src; 3],
         tmin: Src,
         extent: Src,
+        /// The instances it takes (`InstanceInclusionMask`, low 8 bits).
+        mask: Src,
         scene: Reg,
         /// Nonzero if [`Native::Find`] found a structure.
         path: Reg,
@@ -122,6 +124,8 @@ pub struct NativeTrace {
     /// The extent: hits from `tmin` up to it count.
     pub extent: Src,
     pub tmin: Src,
+    /// The instances it takes (`InstanceInclusionMask`, low 8 bits).
+    pub mask: Src,
     /// The structure descriptor's first two dwords (its address).
     pub base: [Src; 2],
     /// The lane mask of the lanes that trace (beyond EXEC).
@@ -258,6 +262,25 @@ pub fn native_trace_mode() -> u8 {
     })
 }
 
+/// `VICTORY_RT_NATIVE_SKIP=<hash>[@<header>],...` (local, a measurement): these programs, or
+/// only these regions of them (header offset in hex), are left out of [`KNOWN`].
+fn skipped(spec: &Spec) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<(String, Option<usize>)>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| {
+                let (h, at) = x.trim().split_once('@').map_or((x.trim(), None), |(h, a)| (h, usize::from_str_radix(a.trim_start_matches("0x"), 16).ok()));
+                (h.to_ascii_lowercase(), at)
+            })
+            .collect()
+    })
+    .iter()
+    .any(|(h, at)| spec.shader.starts_with(h.as_str()) && at.is_none_or(|a| a == spec.header))
+}
+
 /// Whether the console's walk stays where no host structure is found.
 fn console_walk() -> bool {
     native_trace_mode() != 3
@@ -268,10 +291,10 @@ fn console_walk() -> bool {
 /// the programs whose regions [`replaced`] would replace. None for others.
 pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let shader = shader.to_ascii_lowercase();
-    let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader).map(|k| format!("{:#x}", k.header)).collect();
+    let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader && !skipped(k)).map(|k| format!("{:#x}", k.header)).collect();
     let mode = native_trace_mode();
     (mode != 0 && !headers.is_empty())
-        .then(|| format!("native trace {mode} flags {:?} regions {} v6 closest", flag_override(), headers.join(",")).into_bytes())
+        .then(|| format!("native trace {mode} flags {:?} regions {} v8 masked", flag_override(), headers.join(",")).into_bytes())
 }
 
 thread_local! {
@@ -303,7 +326,7 @@ pub(crate) fn replaced(p: &Program) -> Option<Program> {
         return None;
     }
     let shader = SHADER.with(|s| s.borrow().clone())?;
-    if !KNOWN.iter().any(|k| k.shader == shader) {
+    if !KNOWN.iter().any(|k| k.shader == shader && !skipped(k)) {
         return None;
     }
     let names_ours = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -314,7 +337,7 @@ pub(crate) fn replaced(p: &Program) -> Option<Program> {
         return None;
     }
     let mut out: Option<Program> = None;
-    for (id, spec) in KNOWN.iter().filter(|k| k.shader == shader).enumerate() {
+    for (id, spec) in KNOWN.iter().filter(|k| k.shader == shader && !skipped(k)).enumerate() {
         let now = out.as_ref().unwrap_or(p);
         match replace(now, spec, id as u32) {
             Ok((q, how)) => {
@@ -374,6 +397,8 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     // The minimum distance the walk takes hits from (`t < tmin` refused);
     // for the per-lane walks only, so far (the others take 0).
     let tmin = if at == 2 { minimum(p, r, ray[0]).map_or(Ok(Src::Const(0)), |m| src(&m))? } else { Src::Const(0) };
+    // The instances the walk takes: its mask test's, else all.
+    let mask = instance_mask(p, r)?.map_or(Ok(Src::Const(0xFF)), |m| src(&m))?;
     // Where the region's ways out meet: past blocks that only branch on.
     let body: HashSet<usize> = r.blocks.iter().copied().collect();
     let only_branches = |b: usize| p.blocks[b].insts.iter().all(|i| matches!(i.name(), "s_branch" | "s_nop"));
@@ -395,7 +420,7 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     let entries: Vec<usize> = p.blocks[r.header].preds.iter().copied().filter(|q| !body.contains(q)).collect();
     let u = uses(p, &all, r, join, r.ray[at].0)?;
     let how = format!(
-        "lanes {:?}, hit words {:?}, distance {:?}, {} committed reads after{}",
+        "mask {mask:?}, lanes {:?}, hit words {:?}, distance {:?}, {} committed reads after{}",
         u.lanes,
         u.hits,
         u.distance,
@@ -429,7 +454,7 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     };
     if let Some(test) = test {
         let marked = Program { blocks: mark(p.blocks.clone()), ..p.clone() };
-        let q = with_candidates(&marked, r, &test, &ray, base, join, &entries, &u, query, all_hit, keep)?;
+        let q = with_candidates(&marked, r, &test, &ray, base, mask, join, &entries, &u, query, all_hit, keep)?;
         return Ok((q, how));
     }
     if r.textures {
@@ -444,6 +469,7 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
         direction: [ray[4], ray[5], ray[6]],
         extent: ray[0],
         tmin,
+        mask,
         base,
         lanes: u.lanes,
         hits: u.hits.clone(),
@@ -455,7 +481,7 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     // its guard), the lane mask and the old values of what it writes, and
     // writes those and SCC ("found"); then the branch on SCC.
     let mut reads: Vec<Reg> = vec![Reg::S(EXEC)];
-    for s in native.origin.iter().chain(&native.direction).chain([&native.extent, &native.tmin]).chain(&native.base) {
+    for s in native.origin.iter().chain(&native.direction).chain([&native.extent, &native.tmin, &native.mask]).chain(&native.base) {
         if let Src::Reg(r) = *s {
             reads.push(r);
         }
@@ -533,6 +559,139 @@ fn pointer_base(p: &Program, r: &Region) -> Option<((Reg, Option<Known>), (Reg, 
         return Some((known(b), known(b + 1)));
     }
     None
+}
+
+/// The instance mask region `r`'s walk takes instances by: its test of an
+/// instance's dword at +48 (id | mask << 24) as `x & (m << 24)` (then
+/// `!= 0`), with m a constant or `s_lshl_b32 _, s, 24` of a register as the
+/// region is entered. None if the walk tests none (it takes every instance);
+/// an error if its tests disagree.
+fn instance_mask(p: &Program, r: &Region) -> Result<Option<(Reg, Option<Known>)>, String> {
+    let defs = defs(p);
+    let doms = dominators(p);
+    let body: HashSet<usize> = r.blocks.iter().copied().collect();
+    let at = At { p, defs: &defs, body: &body, header: r.header, dom: &doms };
+    let def_inst = |v: Value| -> Option<&ir::Inst> {
+        match defs.get(&v)? {
+            Def::Inst(b, i) => Some(&p.blocks[*b].insts[*i]),
+            _ => None,
+        }
+    };
+    // An address made with 48: the load's offset, or an or/add of 48 a few
+    // steps up it (through moves, lane reads and phis).
+    let with_48 = |v: Value| -> bool {
+        let mut stack = vec![(v, 0u32)];
+        let mut seen: HashSet<Value> = HashSet::new();
+        while let Some((v, depth)) = stack.pop() {
+            if depth > 6 || !seen.insert(v) {
+                continue;
+            }
+            let i = match defs.get(&v) {
+                Some(Def::Phi(b, k)) => {
+                    stack.extend(p.blocks[*b].phis[*k].args.iter().map(|&a| (a, depth + 1)));
+                    continue;
+                }
+                Some(Def::Inst(b, k)) => &p.blocks[*b].insts[*k],
+                _ => continue,
+            };
+            let ops: Vec<&Operand> = match &i.fields {
+                Fields::Valu(x) => x.src.iter().collect(),
+                Fields::Sop { src, .. } => src.iter().collect(),
+                _ => continue,
+            };
+            if matches!(i.name(), "v_or_b32" | "s_or_b32" | "v_add_nc_u32" | "v_add_co_u32" | "s_add_u32" | "s_add_i32")
+                && ops.iter().any(|o| constant(o) == Some(48))
+            {
+                return true;
+            }
+            for o in ops {
+                match *o {
+                    Operand::Vector { reg, .. } => stack.extend(i.read(Reg::V(reg)).map(|x| (x, depth + 1))),
+                    Operand::Scalar { code, .. } if code < 106 => stack.extend(i.read(Reg::S(code)).map(|x| (x, depth + 1))),
+                    _ => {}
+                }
+            }
+        }
+        false
+    };
+    // The operand's value is a load's first dword from an address made with 48.
+    let at_48 = |i: &ir::Inst, o: &Operand| -> bool {
+        let (v, first) = match *o {
+            Operand::Vector { reg, dwords: 1 } => (i.read(Reg::V(reg)), Operand::Vector { reg, dwords: 1 }),
+            Operand::Scalar { code, dwords: 1 } if code < 106 => (i.read(Reg::S(code)), Operand::Scalar { code, dwords: 1 }),
+            _ => return false,
+        };
+        let starts = |d: &Option<Operand>| match (d, first) {
+            (Some(Operand::Vector { reg, .. }), Operand::Vector { reg: f, .. }) => *reg == f,
+            (Some(Operand::Scalar { code, .. }), Operand::Scalar { code: f, .. }) => *code == f,
+            _ => false,
+        };
+        // (through the phis of the walk's blocks: the load is in another block)
+        let mut stack: Vec<(Value, u32)> = v.into_iter().map(|v| (v, 0)).collect();
+        let mut seen: HashSet<Value> = HashSet::new();
+        while let Some((v, depth)) = stack.pop() {
+            if depth > 3 || !seen.insert(v) {
+                continue;
+            }
+            let load = match defs.get(&v) {
+                Some(Def::Phi(b, k)) => {
+                    stack.extend(p.blocks[*b].phis[*k].args.iter().map(|&a| (a, depth + 1)));
+                    continue;
+                }
+                Some(Def::Inst(b, k)) => &p.blocks[*b].insts[*k],
+                _ => continue,
+            };
+            let ok = match &load.fields {
+                Fields::Flat { dst, addr: Some(Operand::Vector { reg, .. }), offset, .. } if load.name().starts_with("global_load_dword") => {
+                    starts(dst) && (*offset == 48 || load.read(Reg::V(*reg)).is_some_and(with_48))
+                }
+                Fields::Smem { data, base: Operand::Scalar { code, .. }, offset, .. } if load.name().starts_with("s_load_dword") => {
+                    starts(data) && (*offset == 48 || load.read(Reg::S(*code)).is_some_and(with_48))
+                }
+                _ => false,
+            };
+            if ok {
+                return true;
+            }
+        }
+        false
+    };
+    let mut found: Vec<(Reg, Option<Known>)> = Vec::new();
+    for &b in &r.blocks {
+        for i in &p.blocks[b].insts {
+            let src: &[Operand] = match (&i.fields, i.name()) {
+                (Fields::Valu(v), "v_and_b32") if v.sdwa.is_none() && v.dpp.is_none() => &v.src,
+                (Fields::Sop { src, .. }, "s_and_b32") => src,
+                _ => continue,
+            };
+            let [a, c] = src else { continue };
+            for (m, x) in [(a, c), (c, a)] {
+                if !at_48(i, x) {
+                    continue;
+                }
+                if let Some(k) = constant(m)
+                    && k != 0
+                    && k & 0xff_ffff == 0
+                {
+                    found.push((Reg::S(0), Some(Known::Const(k >> 24))));
+                } else if let Operand::Scalar { code, dwords: 1 } = *m
+                    && let Some(shl) = i.read(Reg::S(code)).and_then(def_inst)
+                    && shl.name() == "s_lshl_b32"
+                    && let Fields::Sop { src: s2, .. } = &shl.fields
+                    && s2.get(1).and_then(constant) == Some(24)
+                    && let Some(&Operand::Scalar { code: y, dwords: 1 }) = s2.first()
+                {
+                    let k = shl.read(Reg::S(y)).and_then(|v| entering(v, &at, &mut HashSet::new()));
+                    found.push((Reg::S(y), k));
+                }
+            }
+        }
+    }
+    let Some(&first) = found.first() else { return Ok(None) };
+    if found.iter().any(|f| f.1 != first.1) {
+        return Err(format!("instance mask tests that disagree: {found:?}"));
+    }
+    Ok(Some(first))
 }
 
 /// The minimum distance region `r` takes hits from: the other side of a
@@ -1046,6 +1205,7 @@ fn with_candidates(
     test: &Test,
     ray: &[Src],
     base: [Src; 2],
+    mask: Src,
     join: usize,
     entries: &[usize],
     u: &Uses,
@@ -1177,7 +1337,7 @@ fn with_candidates(
         new.push(block(vec![found], ir::Exit::Jump(begin)));
     }
     let mut begin_reads = src_regs(ray);
-    begin_reads.extend(src_regs(&[tmin]));
+    begin_reads.extend(src_regs(&[tmin, mask]));
     begin_reads.push(Reg::S(OWN_SCENE));
     begin_reads.push(Reg::S(OWN_PATH));
     begin_reads.extend(u.lanes);
@@ -1187,6 +1347,7 @@ fn with_candidates(
         direction: [ray[4], ray[5], ray[6]],
         tmin,
         extent: ray[0],
+        mask,
         scene: Reg::S(OWN_SCENE),
         path: Reg::S(OWN_PATH),
         lanes: u.lanes,

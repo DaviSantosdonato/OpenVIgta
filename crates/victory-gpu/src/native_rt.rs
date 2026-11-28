@@ -399,7 +399,7 @@ fn copy_counters(state: &State, list: &ID3D12GraphicsCommandList4) {
     );
     unsafe {
         list.ResourceBarrier(std::slice::from_ref(&to_copy));
-        list.CopyBufferRegion(back, 0, gpu, 0, 16);
+        list.CopyBufferRegion(back, 0, gpu, 0, 28);
         list.ResourceBarrier(std::slice::from_ref(&back_to_uav));
     }
     release(to_copy);
@@ -423,14 +423,14 @@ fn say() {
         let a = |i: usize| ASKED[i].load(Relaxed);
         let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = guard.as_ref() {
-            let mut c = [0u32; 4];
+            let mut c = [0u32; 7];
             if let Some((_, _, data)) = &state.counters {
-                // SAFETY: the mapped readback buffer holds 16 bytes of counters.
-                unsafe { std::ptr::copy_nonoverlapping(*data as *const u32, c.as_mut_ptr(), 4) };
+                // SAFETY: the mapped readback buffer holds 28 bytes of counters.
+                unsafe { std::ptr::copy_nonoverlapping(*data as *const u32, c.as_mut_ptr(), 7) };
             }
             let listed: Vec<String> = state.scenes.iter().map(|s| format!("{:#x}", s.title)).collect();
             tracing::info!(
-                "native traces (VICTORY_RT_NATIVE_TRACE): the scenes' word asked for {} times, given {}, {} without a view heap of ours, {} without free slots; shader waves with the table {}, that found a scene {}; lanes traced {}, hits {}; {} top-level structures seen at {} title addresses, {} listed (a place given up {} times): {}",
+                "native traces (VICTORY_RT_NATIVE_TRACE): the scenes' word asked for {} times, given {}, {} without a view heap of ours, {} without free slots; shader waves with the table {}, that found a scene {}; lanes traced {}, hits {}; closest-hit walks {} rays, candidates looked at {}, committed {}; {} top-level structures seen at {} title addresses, {} listed (a place given up {} times): {}",
                 a(0),
                 a(3),
                 a(1),
@@ -439,6 +439,9 @@ fn say() {
                 c[1],
                 c[2],
                 c[3],
+                c[6],
+                c[4],
+                c[5],
                 STATS[1].load(Relaxed),
                 state.titles.len(),
                 state.scenes.len(),
@@ -753,15 +756,50 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                 state.scratch_used = 0;
                 state.batch.clear();
                 let mut kept: Vec<u8> = Vec::with_capacity(instances.len());
+                // What the title's top levels hold (local diagnostics, once per title address).
+                {
+                    static TOLD: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+                    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+                    if told.get_or_insert_with(HashSet::new).insert(*dest) {
+                        let n = instances.len() / 64;
+                        let masks: Vec<u8> = instances.chunks_exact(64).map(|c| c[51]).collect();
+                        let unmasked = masks.iter().filter(|&&m| m == 0).count();
+                        let mut seen: HashSet<Vec<u8>> = HashSet::new();
+                        let mut copies = 0;
+                        for c in instances.chunks_exact(64) {
+                            let mut key = c[..48].to_vec();
+                            key.extend_from_slice(&c[56..64]);
+                            if !seen.insert(key) {
+                                copies += 1;
+                            }
+                        }
+                        let mut by_mask: HashMap<u8, usize> = HashMap::new();
+                        for m in &masks {
+                            *by_mask.entry(*m).or_insert(0) += 1;
+                        }
+                        let mut by_mask: Vec<(u8, usize)> = by_mask.into_iter().collect();
+                        by_mask.sort_by(|a, b| b.1.cmp(&a.1));
+                        tracing::info!(
+                            "a top level at {dest:#x} of the title's: {n} instances, {unmasked} of mask 0, {copies} the same bottom level and transform as another; masks {:?}",
+                            &by_mask[..by_mask.len().min(8)]
+                        );
+                    }
+                }
                 for chunk in instances.chunks_exact(64) {
                     let at = u64::from_le_bytes(chunk[56..64].try_into().unwrap_or_default());
+                    // (an instance of mask 0 no ray takes: inactive, as the console's builder leaves it out)
+                    let at = if chunk[51] == 0 { 0 } else { at };
                     // An instance whose bottom structure is not ours stays, inactive (no
                     // structure): the instances keep the title's numbers
                     // (`CommittedInstanceIndex` of the walks that give them back).
-                    let ours = resolve(state, at).unwrap_or_else(|| {
-                        STATS[5].fetch_add(1, Relaxed);
+                    let ours = if at == 0 {
                         0
-                    });
+                    } else {
+                        resolve(state, at).unwrap_or_else(|| {
+                            STATS[5].fetch_add(1, Relaxed);
+                            0
+                        })
+                    };
                     kept.extend_from_slice(&chunk[..56]);
                     kept.extend_from_slice(&ours.to_le_bytes());
                 }

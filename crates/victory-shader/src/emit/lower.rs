@@ -6264,7 +6264,7 @@ impl<'a> Lower<'a> {
                 self.vals.insert(inst.write(*path).ok_or(NO_VALUE)?, Val::I32(on));
                 Ok(())
             }
-            Native::Begin { query, origin, direction, tmin, extent, scene, path, lanes } => {
+            Native::Begin { query, origin, direction, tmin, extent, mask, scene, path, lanes } => {
                 let guard = self.guard(b, i)?;
                 let (tmin, extent) = (self.native_float(inst, *tmin)?, self.native_float(inst, *extent)?);
                 let ray = [
@@ -6296,14 +6296,20 @@ impl<'a> Lower<'a> {
                 let q = self.native_query(*query);
                 let tracing = self.begin_guarded(Some(active));
                 let handle = self.s.native_scene_at(self.cur, word, index);
-                let (flags, mask) = (self.s.m.i32(query.flags), self.s.m.i32(0xFF));
+                let flags = self.s.m.i32(query.flags);
+                let mask = self.native_int(inst, *mask)?;
+                let low = self.s.m.i32(0xFF);
+                let mask = self.s.m.bin(self.cur, Bin::And, mask, low);
                 self.s.trace_ray_inline(self.cur, q, handle, flags, mask, ray);
                 self.end_guarded(tracing, &[]);
-                // Counted per wave: lanes traced.
+                // Counted per wave: lanes traced (and those of the closest-hit walks, counter 6).
                 let c = self.cur;
                 let (first, traced) = (self.s.wave_first(c), self.s.wave_count(c, active));
                 let counting = self.begin_guarded(Some(first));
                 self.s.native_count(self.cur, word, 2, traced);
+                if query.flags & 4 == 0 {
+                    self.s.native_count(self.cur, word, 6, traced);
+                }
                 self.end_guarded(counting, &[]);
                 self.lane_bits_for(inst, active);
                 Ok(())
@@ -6315,6 +6321,15 @@ impl<'a> Lower<'a> {
                 let more = self.s.ray_query_proceed(self.cur, q);
                 let no = self.s.m.bool(false);
                 let more = self.end_guarded(at, &[(more, no)])[0];
+                // Counted per wave, for the closest-hit walks: candidates looked at (counter 4).
+                if query.flags & 4 == 0 {
+                    let word = self.host_word(scenes, 0, 0);
+                    let c = self.cur;
+                    let (first, n) = (self.s.wave_first(c), self.s.wave_count(c, more));
+                    let counting = self.begin_guarded(Some(first));
+                    self.s.native_count(self.cur, word, 4, n);
+                    self.end_guarded(counting, &[]);
+                }
                 self.lane_bits_for(inst, more);
                 Ok(())
             }
@@ -6382,6 +6397,15 @@ impl<'a> Lower<'a> {
                 let mut yes = self.s.m.cmp(self.cur, pred::EQ, x, w);
                 if let Some(g) = guard {
                     yes = self.s.m.bin(self.cur, Bin::And, yes, g);
+                }
+                // Counted per wave, for the closest-hit walks: candidates committed (counter 5).
+                if query.flags & 4 == 0 {
+                    let word = self.host_word(scenes, 0, 0);
+                    let c = self.cur;
+                    let (first, n) = (self.s.wave_first(c), self.s.wave_count(c, yes));
+                    let counting = self.begin_guarded(Some(first));
+                    self.s.native_count(self.cur, word, 5, n);
+                    self.end_guarded(counting, &[]);
                 }
                 let at = self.begin_guarded(Some(yes));
                 self.s.ray_query_commit(self.cur, q);
@@ -6579,6 +6603,7 @@ impl<'a> Lower<'a> {
             extent,
         ];
         let (d0, d1) = (int(self, n.base[0])?, int(self, n.base[1])?);
+        let mask = int(self, n.mask)?;
         let mut active = guard.unwrap_or_else(|| self.s.m.bool(true));
         if let Some(r) = n.lanes {
             let v = inst.read(r).ok_or(NO_VALUE)?;
@@ -6615,7 +6640,9 @@ impl<'a> Lower<'a> {
         self.end_guarded(counting, &[]);
         let inner = self.begin_guarded(Some(tracing));
         let c = self.cur;
-        let (flags, mask) = (self.s.m.i32(n.flags), self.s.m.i32(0xFF));
+        let flags = self.s.m.i32(n.flags);
+        let low = self.s.m.i32(0xFF);
+        let mask = self.s.m.bin(c, Bin::And, mask, low);
         self.s.trace_ray_inline(c, query, scene, flags, mask, ray);
         // Opaque and ending at the first hit: one step commits it.
         self.s.ray_query_proceed(c, query);
