@@ -1651,6 +1651,16 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // Local, native ray tracing: the native scenes' lookup table in the
+        // bound view heap (u32::MAX: none; the shader then traces natively
+        // nowhere).
+        if kind == victory_shader::emit::USER_NATIVE_SCENES {
+            let heap = match self.heaps[0] {
+                0 => None,
+                h => crate::descriptor::heap(h as This).host(),
+            };
+            return heap.and_then(crate::native_rt::heap_base).unwrap_or(u32::MAX);
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;

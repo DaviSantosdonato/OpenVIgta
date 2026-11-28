@@ -76,10 +76,141 @@ struct State {
     /// A compacted copy's title address: its source's.
     aliases: HashMap<u64, u64>,
     scratch: Option<(ID3D12Resource, u64, u64)>,
+    /// Top-level structures shaders can find (phase 2.2): at most
+    /// `NATIVE_SCENES`, in the lookup table's order.
+    scenes: Vec<Scene>,
+    /// Bumped when `scenes` changes: view heaps are written again.
+    scene_version: u64,
+    /// The next scene a new one takes the place of, when all are in use.
+    next_scene: usize,
+    /// The lookup table: an upload buffer, mapped.
+    table: Option<(ID3D12Resource, usize)>,
+    /// Per host view heap (by address): its block of slots (the table, then
+    /// the scenes) and the scene version written there.
+    heaps: HashMap<usize, (u32, u64)>,
 }
 
 // SAFETY: D3D12 resources are free-threaded; the map is behind the mutex.
 unsafe impl Send for State {}
+
+/// A top-level structure of ours that shaders can find by the title's
+/// address (phase 2.2).
+struct Scene {
+    title: u64,
+    gpu: u64,
+    buffer: ID3D12Resource,
+}
+
+/// The lookup table's bytes: the count, then per scene its title range in
+/// 256-byte units (low dword, high byte, low dword, high byte), from byte 16
+/// (`victory_shader::emit::Shader::native_scene`).
+const TABLE_BYTES: u64 = 16 + 16 * victory_shader::emit::NATIVE_SCENES as u64;
+
+/// The bytes past a title structure's address that count as its own
+/// (`VICTORY_NATIVE_SCENE_WINDOW`, 4096): the console's descriptor may name
+/// the structure past its start.
+fn scene_window() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_SCENE_WINDOW").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4096)
+    })
+}
+
+/// The top-level structure of ours for the title's `title` is one shaders can
+/// find: listed (or its entry brought up to date), and the table written.
+fn note_scene(state: &mut State, device: &ID3D12Device, title: u64) {
+    let Some(native) = state.structures.get(&title) else { return };
+    let (gpu, buffer) = (native.gpu, native.buffer.clone());
+    if state.scenes.iter().any(|s| s.title == title && s.gpu == gpu) {
+        return;
+    }
+    let most = victory_shader::emit::NATIVE_SCENES as usize;
+    let scene = Scene { title, gpu, buffer };
+    if let Some(at) = state.scenes.iter().position(|s| s.title == title) {
+        state.scenes[at] = scene;
+    } else if state.scenes.len() < most {
+        state.scenes.push(scene);
+    } else {
+        let at = state.next_scene % most;
+        state.next_scene += 1;
+        state.scenes[at] = scene;
+    }
+    state.scene_version += 1;
+    if state.table.is_none() {
+        state.table = table(device);
+    }
+    let Some((_, data)) = &state.table else { return };
+    let mut words = vec![0u32; (TABLE_BYTES / 4) as usize];
+    words[0] = state.scenes.len() as u32;
+    for (i, s) in state.scenes.iter().enumerate() {
+        let (start, end) = (s.title >> 8, (s.title + scene_window()).div_ceil(256));
+        words[4 + 4 * i..8 + 4 * i].copy_from_slice(&[start as u32, (start >> 32) as u32 & 0xFF, end as u32, (end >> 32) as u32 & 0xFF]);
+    }
+    // SAFETY: the mapped table holds TABLE_BYTES.
+    // shortcut: written in place; a shader reading it this moment may see
+    // half of it (a scene changes when its structure outgrows its buffer).
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), *data as *mut u32, words.len()) };
+}
+
+/// The lookup table's buffer, in upload memory, mapped: its address.
+fn table(device: &ID3D12Device) -> Option<(ID3D12Resource, usize)> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: TABLE_BYTES.next_multiple_of(256),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation and mapping of an upload buffer.
+    unsafe {
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut made).ok()?;
+        let made = made?;
+        let mut data = std::ptr::null_mut();
+        made.Map(0, None, Some(&mut data)).ok()?;
+        std::ptr::write_bytes(data.cast::<u8>(), 0, TABLE_BYTES as usize);
+        crate::host::name(&made, || "native ray-tracing scenes' lookup table".into());
+        Some((made, data as usize))
+    }
+}
+
+/// For a shader that finds native scenes (`USER_NATIVE_SCENES`): the slot of
+/// `heap` where their lookup table is, the scenes in the slots after it,
+/// written again if the scenes changed since. None without native builds or
+/// slots.
+pub(crate) fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
+    if !on() {
+        return None;
+    }
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = guard.get_or_insert_with(State::default);
+    let key = std::ptr::from_ref(heap) as usize;
+    let (base, written) = match state.heaps.get(&key) {
+        Some(&run) => run,
+        // Held for the heap's life, as the memory copies' slots are.
+        None => (heap.dynamic(1 + victory_shader::emit::NATIVE_SCENES)?, u64::MAX),
+    };
+    if written != state.scene_version {
+        if state.table.is_none() {
+            let device = crate::host::host()?.device.clone();
+            state.table = table(&device);
+        }
+        let (table, _) = state.table.as_ref()?;
+        heap.raw_srv_at(base, table, TABLE_BYTES);
+        for i in 0..victory_shader::emit::NATIVE_SCENES {
+            match state.scenes.get(i as usize) {
+                Some(s) => heap.scene_at(base + 1 + i, Some(&s.buffer), s.gpu),
+                None => heap.scene_at(base + 1 + i, None, 0),
+            }
+        }
+        state.heaps.insert(key, (base, state.scene_version));
+    }
+    Some(base)
+}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -356,6 +487,9 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                     Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: address },
                 };
                 if build_one(state, &device, host, &list, *dest, &inputs) {
+                    if let Ok(plain) = device.cast::<ID3D12Device>() {
+                        note_scene(state, &plain, *dest);
+                    }
                     STATS[1].fetch_add(1, Relaxed);
                     STATS[4].fetch_add(u64::from(n), Relaxed);
                     recorded = true;

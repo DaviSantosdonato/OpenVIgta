@@ -100,6 +100,13 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+/// `RootType::Other` code of a user-data dword the host computes (local,
+/// native ray tracing): the view heap slot of the native scenes' lookup
+/// table; the scenes follow it ([`Shader::native_scene`]).
+pub const USER_NATIVE_SCENES: u32 = 0x110;
+/// The most native scenes a lookup table holds.
+pub const NATIVE_SCENES: u32 = 16;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
@@ -471,12 +478,75 @@ impl Shader {
     /// A ray-tracing structure in the view heap at `index`
     /// (`RaytracingAccelerationStructure`, resource kind 16; local, native
     /// ray tracing).
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn scene_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
         self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
     }
 
+    /// The native scene the console's structure descriptor names (dwords
+    /// `d0`, `d1`: the base address, 40 bits in 256-byte units, in dword 0
+    /// and the low byte of dword 1): looked for in the lookup table at view
+    /// heap slot `base` (a raw buffer: dword 0 the count, then per scene its
+    /// title range [start, end) in 256-byte units, as low dword, high byte,
+    /// low dword, high byte, from byte 16), whose scenes are in the slots
+    /// after it. Gives whether one was found and its handle (scene 0's if
+    /// none).
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn native_scene(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
+        use super::bitcode::{Bin, Cast, pred};
+        let i32t = self.t.i32;
+        let table = self.heap_handle_at(block, base, false, false, (11, 0), true);
+        let load = |s: &mut Self, byte: u32| -> [V; 4] {
+            let (at, undef, mask, align) = (s.m.i32(byte), s.m.undef(i32t), s.m.i8(0xF), s.m.i32(4));
+            let res = s.t.res_ret;
+            let r = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, at, undef, mask, align]);
+            [0, 1, 2, 3].map(|k| {
+                let x = s.m.extract(block, r, k);
+                s.m.cast(block, Cast::Bitcast, x, i32t)
+            })
+        };
+        let count = load(self, 0)[0];
+        let ff = self.m.i32(0xFF);
+        let hi = self.m.bin(block, Bin::And, d1, ff);
+        let lo = d0;
+        let mut found = self.m.bool(false);
+        let mut index = self.m.i32(0);
+        for i in 0..NATIVE_SCENES {
+            let [s_lo, s_hi, e_lo, e_hi] = load(self, 16 + 16 * i);
+            // (hi, lo) >= (s_hi, s_lo) and < (e_hi, e_lo).
+            let above = self.m.cmp(block, pred::IUGT, hi, s_hi);
+            let same = self.m.cmp(block, pred::EQ, hi, s_hi);
+            let lo_ge = self.m.cmp(block, pred::IUGE, lo, s_lo);
+            let at_start = self.m.bin(block, Bin::And, same, lo_ge);
+            let from = self.m.bin(block, Bin::Or, above, at_start);
+            let below = self.m.cmp(block, pred::IULT, hi, e_hi);
+            let same_end = self.m.cmp(block, pred::EQ, hi, e_hi);
+            let lo_lt = self.m.cmp(block, pred::IULT, lo, e_lo);
+            let before_end = self.m.bin(block, Bin::And, same_end, lo_lt);
+            let to = self.m.bin(block, Bin::Or, below, before_end);
+            let n = self.m.i32(i);
+            let listed = self.m.cmp(block, pred::IULT, n, count);
+            let inside = self.m.bin(block, Bin::And, from, to);
+            let inside = self.m.bin(block, Bin::And, inside, listed);
+            let t = self.m.bool(true);
+            let first = self.m.bin(block, Bin::Xor, found, t);
+            let take = self.m.bin(block, Bin::And, inside, first);
+            index = self.m.select(block, take, n, index);
+            found = self.m.bin(block, Bin::Or, found, take);
+        }
+        let one = self.m.i32(1);
+        let at = self.m.bin(block, Bin::Add, base, one);
+        let at = self.m.bin(block, Bin::Add, at, index);
+        let scene = self.scene_handle(block, at, false);
+        (found, scene)
+    }
+
     /// A ray query (`RayQuery<flags>`): its handle. Declares inline ray
     /// tracing.
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query(&mut self, block: usize, flags: u32) -> V {
         self.flags |= flags::RAYTRACING_1_1;
         let f = self.m.i32(flags);
@@ -486,6 +556,8 @@ impl Shader {
 
     /// `TraceRayInline` of ray query `query` into `scene` (a [`Shader::scene_handle`]):
     /// `ray` is origin x y z, t min, direction x y z, t max.
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn trace_ray_inline(&mut self, block: usize, query: V, scene: V, flags: V, mask: V, ray: [V; 8]) {
         let mut args = vec![query, scene, flags, mask];
         args.extend(ray);
@@ -494,18 +566,24 @@ impl Shader {
     }
 
     /// `Proceed()`: whether a candidate is to be looked at.
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query_proceed(&mut self, block: usize, query: V) -> V {
         let i1 = self.t.i1;
         self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[query])
     }
 
     /// `CommittedStatus()`: 0 nothing, 1 a triangle, 2 a procedural primitive.
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query_committed_status(&mut self, block: usize, query: V) -> V {
         let i32t = self.t.i32;
         self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query])
     }
 
     /// `CommittedRayT()`.
+    // (Used by the tests until the traversal regions are replaced, 2.4.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ray_query_committed_t(&mut self, block: usize, query: V) -> V {
         let f32t = self.t.f32;
         self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query])

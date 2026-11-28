@@ -3742,6 +3742,56 @@ impl HostHeap {
         self.keep(index, Some(buffer.clone()));
     }
 
+    /// Makes slot `index` (a dynamic one) a raw shader resource view of the
+    /// first `len` bytes of `buffer` (local, native ray tracing: the scenes'
+    /// lookup table, in upload memory, which takes no unordered access view).
+    pub(crate) fn raw_srv_at(&self, index: u32, buffer: &ID3D12Resource, len: u64) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: (len / 4).max(1) as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a slot of our heap and a live buffer of at least `len` bytes.
+        unsafe { host.device.CreateShaderResourceView(buffer, Some(&desc), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 1);
+        self.keep(index, Some(buffer.clone()));
+    }
+
+    /// Makes slot `index` (a dynamic one) a ray-tracing structure view of the
+    /// structure at `location` in `buffer` (local, native ray tracing); with
+    /// none, a null structure, which every ray misses.
+    pub(crate) fn scene_at(&self, index: u32, buffer: Option<&ID3D12Resource>, location: u64) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                    Location: if buffer.is_some() { location } else { 0 },
+                },
+            },
+        };
+        // SAFETY: a slot of our heap; the structure view names no resource
+        // (its address is in the description).
+        unsafe { host.device.CreateShaderResourceView(None, Some(&desc), self.at(index)) };
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, 0);
+        self.keep(index, buffer.cloned());
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
