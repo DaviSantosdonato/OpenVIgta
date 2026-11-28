@@ -13,8 +13,11 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// Timestamp pairs in the ring.
-const SLOTS: usize = 1 << 16;
+/// Timestamp pairs in the ring (few with only our own work, which comes round to a slot
+/// many frames later all the same).
+fn slots() -> usize {
+    if on() { 1 << 16 } else { 1024 }
+}
 
 struct Times {
     heap: ID3D12QueryHeap,
@@ -38,18 +41,25 @@ unsafe impl Send for Times {}
 
 static TIMES: Mutex<Option<Option<Times>>> = Mutex::new(None);
 
-/// `VICTORY_PIPE_TIMES=1`.
+/// `VICTORY_PIPE_TIMES=1`: every dispatch and draw.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PIPE_TIMES"))
+    *ON.get_or_init(|| std::env::var("VICTORY_PIPE_TIMES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_PIPE_TIMES=1` or `2` (only our own work: no timestamps between the title's
+/// dispatches, which keep them from overlapping).
+pub(crate) fn on_ours() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PIPE_TIMES").is_ok_and(|v| matches!(v.trim(), "1" | "2")))
 }
 
 fn make() -> Option<Times> {
     let host = crate::host::host()?;
     let device = &host.device;
-    let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: (2 * SLOTS) as u32, NodeMask: 0 };
+    let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: (2 * slots()) as u32, NodeMask: 0 };
     let mut heap: Option<ID3D12QueryHeap> = None;
-    let bytes = (16 * SLOTS) as u64;
+    let bytes = (16 * slots()) as u64;
     let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let rdesc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -76,7 +86,7 @@ fn make() -> Option<Times> {
             heap: heap?,
             back,
             data: data as usize,
-            owner: vec![None; SLOTS],
+            owner: vec![None; slots()],
             next: 0,
             names: Vec::new(),
             index: HashMap::new(),
@@ -93,7 +103,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, program: &str) -> Option<u
     let mut guard = TIMES.lock().unwrap_or_else(|e| e.into_inner());
     let t = guard.get_or_insert_with(make).as_mut()?;
     let slot = t.next;
-    t.next = (t.next + 1) % SLOTS;
+    t.next = (t.next + 1) % slots();
     if let Some(p) = t.owner[slot] {
         // SAFETY: inside the mapping; this slot's last use finished long ago.
         let (start, end) = unsafe {

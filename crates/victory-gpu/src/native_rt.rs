@@ -76,6 +76,10 @@ struct State {
     /// A compacted copy's title address: its source's.
     aliases: HashMap<u64, u64>,
     scratch: Option<(ID3D12Resource, u64, u64)>,
+    /// Bytes of the scratch the builds since the last barrier use (each its
+    /// own, so that they run side by side), and the structures they build.
+    scratch_used: u64,
+    batch: HashSet<u64>,
     /// Top-level structures shaders can find (phase 2.2): at most
     /// `NATIVE_SCENES`, in the lookup table's order.
     scenes: Vec<Scene>,
@@ -363,6 +367,23 @@ fn say() {
         }
     }
     let g = |i: usize| STATS[i].load(Relaxed);
+    static LAST: Mutex<(u64, [u64; 5])> = Mutex::new((0, [0; 5]));
+    {
+        let frame = crate::frame::current();
+        let now: [u64; 5] = std::array::from_fn(|i| CPU[i].load(Relaxed));
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let frames = frame.saturating_sub(last.0).max(1) as f64;
+        let ms = |i: usize| (now[i] - last.1[i]) as f64 / 1e6 / frames;
+        tracing::info!(
+            "native builds on the CPU, per frame: {:.2} ms in the title's calls, {:.2} ms recording them ({:.2} finding host copies, {:.2} refreshing them, {:.2} prebuild sizes)",
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3),
+            ms(4)
+        );
+        *last = (frame, now);
+    }
     tracing::info!(
         "native ray-tracing builds (VICTORY_BVH_NATIVE): bottom {} built, {} left out (no host copy of a geometry); top {} built, {} instances given, {} left out (unknown bottom structure); {} failed; {} triangles; {} MB of structures",
         g(0),
@@ -401,8 +422,21 @@ pub fn builds(list: *const Object, builds: Vec<Build>) -> bool {
     if !on() || builds.is_empty() {
         return false;
     }
-    crate::list::external(list, Box::new(move |host| record(host, &builds)))
+    let began = std::time::Instant::now();
+    let done = crate::list::external(list, Box::new(move |host| {
+        let began = std::time::Instant::now();
+        let r = record(host, &builds);
+        CPU[1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+        r
+    }));
+    CPU[0].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    done
 }
+
+/// Since the start, nanoseconds of the CPU: in [`builds`] (the title's thread, recording
+/// included where the list is recorded at once), in [`record`], and in it finding host
+/// copies, refreshing them, asking for prebuild sizes.
+static CPU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 fn bytes_of(format: u32) -> u64 {
     match DXGI_FORMAT(format as i32) {
@@ -425,9 +459,14 @@ fn index_bytes(format: u32) -> u64 {
 /// The host address of `len` bytes of title memory at `at`, brought up to
 /// date when `host` runs, as a draw's root view is (`draw.rs`).
 fn host_address(host: &HostList, at: u64, len: u64) -> Option<u64> {
-    let shadow = crate::shadow::find(at, len.max(1))?;
+    let began = std::time::Instant::now();
+    let shadow = crate::shadow::find(at, len.max(1));
+    CPU[2].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    let shadow = shadow?;
     let len = len.min(shadow.left(at));
+    let began = std::time::Instant::now();
     shadow.refresh(host, at, len);
+    CPU[3].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     Some(shadow.gpu(at))
 }
 
@@ -476,21 +515,35 @@ fn structure(state: &mut State, device: &ID3D12Device, host: &HostList, dest: u6
 }
 
 /// Scratch memory of at least `size` bytes (one, behind a barrier per build).
-fn scratch(state: &mut State, device: &ID3D12Device, host: &HostList, size: u64) -> Option<(ID3D12Resource, u64)> {
-    if let Some((b, s, gpu)) = &state.scratch
-        && *s >= size
-    {
-        return Some((b.clone(), *gpu));
+fn scratch(
+    state: &mut State,
+    device: &ID3D12Device,
+    host: &HostList,
+    list: &ID3D12GraphicsCommandList4,
+    size: u64,
+) -> Option<(ID3D12Resource, u64)> {
+    let size = size.max(1).next_multiple_of(256);
+    let fits = |s: &State| s.scratch.as_ref().is_some_and(|(_, cap, _)| s.scratch_used + size <= *cap);
+    if !fits(state) && state.scratch_used > 0 {
+        // The builds before are done with the scratch they share out.
+        uav_barrier(list);
+        state.scratch_used = 0;
+        state.batch.clear();
     }
-    let size = size.next_power_of_two().max(16 << 20);
-    let made = buffer(device, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
-    // SAFETY: a live buffer.
-    let gpu = unsafe { made.GetGPUVirtualAddress() };
-    if let Some((old, ..)) = state.scratch.replace((made.clone(), size, gpu)) {
-        host.keep(&old);
-        crate::host::retire_resource(old);
+    if !fits(state) {
+        let cap = size.next_power_of_two().max(64 << 20);
+        let made = buffer(device, cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { made.GetGPUVirtualAddress() };
+        if let Some((old, ..)) = state.scratch.replace((made, cap, gpu)) {
+            host.keep(&old);
+            crate::host::retire_resource(old);
+        }
     }
-    Some((made, gpu))
+    let (b, _, gpu) = state.scratch.as_ref()?;
+    let at = *gpu + state.scratch_used;
+    state.scratch_used += size;
+    Some((b.clone(), at))
 }
 
 /// The address of the structure of ours the title's `at` names.
@@ -520,9 +573,13 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
         return false;
     };
     const PERFORM_UPDATE: u32 = 0x20;
-    let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&host.list, "our native structure builds")).flatten();
+    let label = if builds.iter().any(|b| matches!(b, Build::Top { .. })) { "our native builds (with a top level)" } else { "our native builds (bottom only)" };
+    let stamp = crate::pipe_times::on_ours().then(|| crate::pipe_times::begin(&host.list, label)).flatten();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
+    // (The barrier at the end of the last record lies behind us.)
+    state.scratch_used = 0;
+    state.batch.clear();
     let mut recorded = false;
     for build in builds {
         match build {
@@ -600,6 +657,8 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
             Build::Top { dest, flags, instances } => {
                 // The bottom structures built in this list (or before) first.
                 uav_barrier(&list);
+                state.scratch_used = 0;
+                state.batch.clear();
                 let mut kept: Vec<u8> = Vec::with_capacity(instances.len());
                 for chunk in instances.chunks_exact(64) {
                     let at = u64::from_le_bytes(chunk[56..64].try_into().unwrap_or_default());
@@ -664,7 +723,9 @@ fn build_one(
 ) -> bool {
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: a description of live geometry descriptions.
+    let began = std::time::Instant::now();
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+    CPU[4].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
     if info.ResultDataMaxSizeInBytes == 0 {
         STATS[6].fetch_add(1, Relaxed);
         return false;
@@ -673,8 +734,15 @@ fn build_one(
         Ok(d) => d,
         Err(_) => return false,
     };
+    // A structure built twice since the last barrier: the first build done first.
+    if !state.batch.insert(dest) {
+        uav_barrier(list);
+        state.scratch_used = 0;
+        state.batch.clear();
+        state.batch.insert(dest);
+    }
     let (Some(target), Some((scratch_buffer, scratch_gpu))) =
-        (structure(state, &plain, host, dest, info.ResultDataMaxSizeInBytes), scratch(state, &plain, host, info.ScratchDataSizeInBytes))
+        (structure(state, &plain, host, dest, info.ResultDataMaxSizeInBytes), scratch(state, &plain, host, list, info.ScratchDataSizeInBytes))
     else {
         STATS[6].fetch_add(1, Relaxed);
         return false;
@@ -688,7 +756,5 @@ fn build_one(
     // SAFETY: an open list; the structure, scratch and inputs are live.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
     host.keep(&scratch_buffer);
-    // The scratch is used again by the next build.
-    uav_barrier(list);
     true
 }
