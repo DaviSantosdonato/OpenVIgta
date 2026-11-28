@@ -57,8 +57,9 @@ pub enum Native {
     /// The candidate committed where `accept` holds `when`.
     Commit { query: Query, accept: Reg, when: u32 },
     /// After the walk, in the lanes of the mask `traced`: the hit words and
-    /// distance as [`NativeTrace`]'s.
-    End { query: Query, traced: Reg, hits: Vec<Reg>, distance: Option<Reg>, all_hit: bool },
+    /// distance as [`NativeTrace`]'s, and what else the code after reads of
+    /// the committed hit.
+    End { query: Query, traced: Reg, hits: Vec<Reg>, distance: Option<Reg>, extra: Vec<(Reg, Out)>, all_hit: bool },
     /// After the region, a read of the structure for the committed hit: the
     /// query's value where `path` says the walk was native, the read's
     /// otherwise (`keep`: the console's walk is there; else 0).
@@ -87,7 +88,27 @@ pub enum Cand {
     HitGroup,
     /// The geometry's index, shifted up this far.
     GeometryIndex(u8),
+    /// The triangle's index in its geometry.
+    PrimitiveIndex,
+    /// The instance's place among the top level's.
+    InstanceIndex,
     Const(u32),
+}
+
+/// What the code after a walk reads of its committed hit, besides hit words
+/// and distance ([`Native::End`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Out {
+    /// The distance (float bits).
+    RayT,
+    /// The barycentrics (float bits).
+    BaryU,
+    BaryV,
+    /// `HIT_KIND_TRIANGLE_FRONT_FACE` (0xFE) or back (0xFF).
+    HitKind,
+    /// 0: the walk's "gave up" flag (its step count past the limit), which a
+    /// native walk never sets.
+    Zero,
 }
 
 /// A ray query in place of an opaque traversal region: what its operands
@@ -140,6 +161,10 @@ const SHADOW: u32 = 1 | 4 | 0x200;
 /// RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`: a shadow ray whose see-through
 /// candidates the console's own test decides.
 const SHADOW_TESTED: u32 = 4 | 0x200;
+
+/// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`: the closest hit, see-through
+/// candidates decided by the console's test.
+const CLOSEST_TESTED: u32 = 0x200;
 
 /// Scalar registers no console code names (codes past the machine's, from the
 /// top): the native walk's own.
@@ -198,6 +223,23 @@ const KNOWN: &[Spec] = &[
     Spec { shader: "0873f80dd84a3c5c", header: 0x06e0 },
     Spec { shader: "0873f80dd84a3c5c", header: 0x0f30 },
     Spec { shader: "0873f80dd84a3c5c", header: 0x1660 },
+    // f22a76fcb967ee59 (ScreenProbes_ResolveGBuffer) and 6d7fe7745ab9c6d8
+    // (RaytraceVBuffer…Mixed_WithFar): closest-hit walks with the same
+    // candidate test (material flags, alpha in the reflections), committed
+    // where it leaves -1; after them the distance, barycentrics, hit kind,
+    // the "gave up" flag and the committed hit's fields are read.
+    Spec { shader: "f22a76fcb967ee59", header: 0x08b0 },
+    Spec { shader: "f22a76fcb967ee59", header: 0x1738 },
+    Spec { shader: "f22a76fcb967ee59", header: 0x22e8 },
+    Spec { shader: "f22a76fcb967ee59", header: 0x2ff0 },
+    Spec { shader: "f22a76fcb967ee59", header: 0x39f8 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0x0b88 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0x2530 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0x3818 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0x50c8 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0x62a8 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0x79d8 },
+    Spec { shader: "6d7fe7745ab9c6d8", header: 0xa338 },
 ];
 
 /// `VICTORY_RT_NATIVE_TRACE` (local): 1, the known regions are replaced
@@ -229,7 +271,7 @@ pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader).map(|k| format!("{:#x}", k.header)).collect();
     let mode = native_trace_mode();
     (mode != 0 && !headers.is_empty())
-        .then(|| format!("native trace {mode} flags {:?} regions {} v5 per-lane", flag_override(), headers.join(",")).into_bytes())
+        .then(|| format!("native trace {mode} flags {:?} regions {} v6 closest", flag_override(), headers.join(",")).into_bytes())
 }
 
 thread_local! {
@@ -358,11 +400,17 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
         u.hits,
         u.distance,
         u.after.len(),
-        if r.textures { ", candidates tested" } else { "" }
+        if r.textures { ", candidates tested (textures)" } else if candidate_test(p, r).is_some_and(|t| !t.first) { ", candidates tested (closest)" } else { "" }
     );
     let all_hit = native_trace_mode() == 2;
     let keep = console_walk();
-    let query = Query { id, flags: flag_override().unwrap_or(if r.textures { SHADOW_TESTED } else { SHADOW }) };
+    let test = candidate_test(p, r).filter(|t| r.textures || !t.first);
+    let flags = match &test {
+        Some(t) if t.first => SHADOW_TESTED,
+        Some(_) => CLOSEST_TESTED,
+        None => SHADOW,
+    };
+    let query = Query { id, flags: flag_override().unwrap_or(flags) };
     // Without the console's walk: its read of the structure's root before
     // the region (`s_load_dword` of the descriptor's base << 8 | 48), which
     // skips the region for an empty structure, reads "not empty".
@@ -379,10 +427,16 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
         }
         blocks
     };
-    if r.textures {
+    if let Some(test) = test {
         let marked = Program { blocks: mark(p.blocks.clone()), ..p.clone() };
-        let q = with_candidates(&marked, r, &ray, base, join, &entries, &u, query, all_hit, keep)?;
+        let q = with_candidates(&marked, r, &test, &ray, base, join, &entries, &u, query, all_hit, keep)?;
         return Ok((q, how));
+    }
+    if r.textures {
+        return Err("it reads textures without a candidate test".into());
+    }
+    if u.hits.is_empty() && u.distance.is_none() {
+        return Err("nothing after it tests a hit".into());
     }
     let native = NativeTrace {
         flags: query.flags,
@@ -579,6 +633,9 @@ struct Uses {
     hits: Vec<Reg>,
     distance: Option<Reg>,
     after: Vec<((usize, usize), Cand)>,
+    /// What the code after reads as an operand (not the old value a
+    /// lane-masked write keeps) of what the region leaves, first reads only.
+    reads: Vec<(Reg, Value)>,
 }
 
 fn uses(p: &Program, all: &[Region], r: &Region, join: usize, extent: Reg) -> Result<Uses, String> {
@@ -626,10 +683,14 @@ fn uses(p: &Program, all: &[Region], r: &Region, join: usize, extent: Reg) -> Re
     for &b in &after {
         for i in &p.blocks[b].insts {
             let Fields::Valu(v) = &i.fields else { continue };
-            if !matches!(i.name(), "v_cmp_ne_u32" | "v_cmpx_ne_u32" | "v_cmp_eq_u32" | "v_cmpx_eq_u32") {
-                continue;
-            }
-            if let [Operand::Const(128), Operand::Vector { reg, .. }] = v.src[..]
+            // (`!= 0`, `== 0`, or its bit 2 alone: `& 4`)
+            let tests = match i.name() {
+                "v_cmp_ne_u32" | "v_cmpx_ne_u32" | "v_cmp_eq_u32" | "v_cmpx_eq_u32" => Operand::Const(128),
+                "v_and_b32" => Operand::Const(132),
+                _ => continue,
+            };
+            if let [c, Operand::Vector { reg, .. }] = v.src[..]
+                && c == tests
                 && let Some(x) = i.read(Reg::V(reg))
                 && left.get(&x) == Some(&Reg::V(reg))
                 && !hits.contains(&Reg::V(reg))
@@ -637,9 +698,6 @@ fn uses(p: &Program, all: &[Region], r: &Region, join: usize, extent: Reg) -> Re
                 hits.push(Reg::V(reg));
             }
         }
-    }
-    if hits.is_empty() {
-        return Err("nothing after it tests a hit".into());
     }
     hits.sort();
     let distance = j.phis.iter().find(|ph| ph.reg == extent).and_then(|ph| {
@@ -687,22 +745,235 @@ fn uses(p: &Program, all: &[Region], r: &Region, join: usize, extent: Reg) -> Re
             if !from_hit(a, 10, &left, &hits, &def_inst, &mut loaded) {
                 continue;
             }
-            let Some((o, _, _)) = def_inst(a) else { continue };
-            let field = match (o.name(), &o.fields) {
-                ("v_or_b32", Fields::Valu(v)) => v.src.first().and_then(constant),
-                _ => None,
-            };
-            let what = match (field, loaded) {
-                (Some(48), true) => Cand::GeometryIndex(8),
-                (Some(48), false) => Cand::InstanceId,
-                (Some(52), false) => Cand::HitGroup,
-                (Some(60), false) => Cand::Const(0),
-                other => return Err(format!("a read of the structure after it at {:#x} ({other:?})", i.machine.offset)),
-            };
-            reads_after.push(((b, k), what));
+            reads_after.push(((b, k), field_of(p, &defs, i)?));
         }
     }
-    Ok(Uses { lanes, hits, distance, after: reads_after })
+    let mut reads: Vec<(Reg, Value)> = Vec::new();
+    let mut ordered = after.clone();
+    ordered.sort_by_key(|&b| p.blocks[b].offset);
+    for b in ordered {
+        for i in &p.blocks[b].insts {
+            for reg in operands(i) {
+                if let Some(x) = i.read(reg)
+                    && left.contains_key(&x)
+                    && !reads.iter().any(|r| r.0 == reg)
+                {
+                    reads.push((reg, x));
+                }
+            }
+        }
+    }
+    Ok(Uses { lanes, hits, distance, after: reads_after, reads })
+}
+
+/// The registers instruction `i` reads as operands (sources, addresses, data).
+fn operands(i: &ir::Inst) -> Vec<Reg> {
+    let mut v = Vec::new();
+    let mut op = |o: &Operand| match *o {
+        Operand::Vector { reg, dwords } => (0..dwords).for_each(|k| v.push(Reg::V(reg + k))),
+        Operand::Scalar { code, dwords } => (0..dwords).for_each(|k| v.push(Reg::S(code + k))),
+        _ => {}
+    };
+    match &i.fields {
+        Fields::Valu(x) => x.src.iter().for_each(&mut op),
+        Fields::Sop { src, .. } => src.iter().for_each(&mut op),
+        Fields::Flat { addr, data, .. } => addr.iter().chain(data.iter()).for_each(&mut op),
+        Fields::Ds { addr, data, .. } => addr.iter().chain(data.iter()).for_each(&mut op),
+        Fields::Buffer { addr, data, .. } => std::iter::once(addr).chain(data.iter()).for_each(&mut op),
+        Fields::Image { addr, .. } => addr.iter().for_each(&mut op),
+        _ => {}
+    }
+    v
+}
+
+/// What a read of the console's structure takes, by the constants its
+/// address is made with and whether a load lies on the way: an instance's
+/// dword at +48 (id), +52 (hit group), +60 (its bottom level's base: any
+/// value, what is read through it is answered too), +0x70 (its place); a
+/// triangle's (under a base loaded from its instance) +48 (geometry and
+/// flags) and +52/+56 (primitive).
+fn field_of(p: &Program, defs: &HashMap<Value, Def>, load: &ir::Inst) -> Result<Cand, String> {
+    let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), .. } = &load.fields else {
+        return Err(format!("a load at {:#x} without an address register", load.machine.offset));
+    };
+    let start = load.read(Reg::V(*reg)).ok_or("a load address without a value")?;
+    let mut consts: Vec<u32> = Vec::new();
+    let mut loaded = false;
+    let mut seen: HashSet<Value> = HashSet::new();
+    let mut stack = vec![(start, 0u32)];
+    while let Some((v, depth)) = stack.pop() {
+        if depth > 8 || !seen.insert(v) {
+            continue;
+        }
+        let i = match defs.get(&v) {
+            Some(Def::Inst(b, k)) => &p.blocks[*b].insts[*k],
+            Some(Def::Phi(b, k)) => {
+                stack.extend(p.blocks[*b].phis[*k].args.iter().map(|&a| (a, depth + 1)));
+                continue;
+            }
+            _ => continue,
+        };
+        let name = i.name();
+        if name.starts_with("global_load") {
+            loaded |= depth <= 5;
+            continue;
+        }
+        let ops: Vec<&Operand> = match &i.fields {
+            Fields::Valu(x) => x.src.iter().collect(),
+            Fields::Sop { src, .. } => src.iter().collect(),
+            _ => Vec::new(),
+        };
+        let adds = matches!(
+            name,
+            "v_or_b32" | "s_or_b32" | "v_add_nc_u32" | "v_add_co_u32" | "s_add_u32" | "v_cndmask_b32" | "v_lshl_add_u32" | "v_lshl_or_b32"
+        );
+        for (n, o) in ops.iter().enumerate() {
+            if adds && !(name.starts_with("v_lshl_") && n < 2)
+                && let Some(c) = constant(o)
+            {
+                consts.push(c);
+            }
+            match **o {
+                Operand::Vector { reg, dwords } => (0..dwords).filter_map(|k| i.read(Reg::V(reg + k))).for_each(|x| stack.push((x, depth + 1))),
+                Operand::Scalar { code, dwords } if code < 106 => {
+                    (0..dwords).filter_map(|k| i.read(Reg::S(code + k))).for_each(|x| stack.push((x, depth + 1)))
+                }
+                _ => {}
+            }
+        }
+    }
+    let has = |c: u32| consts.contains(&c);
+    Ok(if has(0x70) {
+        Cand::InstanceIndex
+    } else if loaded && (has(52) || has(56)) {
+        Cand::PrimitiveIndex
+    } else if loaded && has(48) {
+        Cand::GeometryIndex(8)
+    } else if has(52) {
+        Cand::HitGroup
+    } else if has(60) {
+        Cand::Const(0)
+    } else if has(48) {
+        Cand::InstanceId
+    } else {
+        return Err(format!("a read of the structure at {:#x} of no known field ({consts:?})", load.machine.offset));
+    })
+}
+
+/// A region's see-through candidate test (see [`with_candidates`]): its first
+/// block, the block it ends at, its blocks, what it decides with and when it
+/// commits, and whether a commit ends the walk.
+struct Test {
+    start: usize,
+    end: usize,
+    sub: Vec<usize>,
+    accept: Reg,
+    when: u32,
+    first: bool,
+}
+
+/// Region `r`'s candidate test, if it has one: its first block begins with
+/// `v_bfe_u32 _, flags, 4, 2` (the instance's opacity bits); it ends at the
+/// nearest block every way from there passes; it decides with
+/// `v_cndmask_b32 vD, 3, 0, vcc` (0 commits and ends the walk) or with
+/// `v_cmp_eq_u32 vcc, -1, vA` ahead of the commit's selects (-1 commits).
+fn candidate_test(p: &Program, r: &Region) -> Option<Test> {
+    let body: HashSet<usize> = r.blocks.iter().copied().collect();
+    let first_real = |b: usize| p.blocks[b].insts.iter().find(|i| i.name() != "s_nop");
+    let is_start = |i: &ir::Inst| {
+        i.name() == "v_bfe_u32"
+            && matches!(&i.fields, Fields::Valu(v) if v.src.get(1) == Some(&Operand::Const(132)) && v.src.get(2) == Some(&Operand::Const(130)))
+    };
+    let starts: Vec<usize> = r.blocks.iter().copied().filter(|&b| first_real(b).is_some_and(is_start)).collect();
+    let [start] = starts[..] else { return None };
+    let reach_without = |skip: usize| -> HashSet<usize> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![start];
+        while let Some(x) = stack.pop() {
+            if x == skip || x == r.header || !body.contains(&x) || !seen.insert(x) {
+                continue;
+            }
+            stack.extend(p.blocks[x].exit.successors());
+        }
+        seen
+    };
+    let leaves = |x: usize| {
+        let next = p.blocks[x].exit.successors();
+        next.is_empty() || next.iter().any(|s| *s == r.header || !body.contains(s))
+    };
+    let end = reach_without(usize::MAX)
+        .into_iter()
+        .filter(|&e| e != start)
+        .filter_map(|e| {
+            let w = reach_without(e);
+            (!w.iter().any(|&x| leaves(x))).then_some((w.len(), e))
+        })
+        .min()
+        .map(|x| x.1)?;
+    let mut sub: Vec<usize> = reach_without(end).into_iter().collect();
+    sub.sort_unstable();
+    let insts: Vec<&ir::Inst> = sub.iter().flat_map(|&b| &p.blocks[b].insts).collect();
+    let ends = insts.iter().find_map(|i| match &i.fields {
+        Fields::Valu(v) if i.name() == "v_cndmask_b32" && v.src.first() == Some(&Operand::Const(131)) && v.src.get(1) == Some(&Operand::Const(128)) => {
+            match v.dst {
+                Some(Operand::Vector { reg, .. }) => Some(Reg::V(reg)),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    if let Some(accept) = ends {
+        return Some(Test { start, end, sub, accept, when: 0, first: true });
+    }
+    // The last `v_cmp_eq_u32 vcc, -1, vA` of the test, ahead of its selects.
+    let commits = insts.iter().rev().find_map(|i| match &i.fields {
+        Fields::Valu(v) if i.name() == "v_cmp_eq_u32" => match v.src[..] {
+            [Operand::Const(193), Operand::Vector { reg, .. }] => Some(Reg::V(reg)),
+            _ => None,
+        },
+        _ => None,
+    })?;
+    Some(Test { start, end, sub, accept: commits, when: u32::MAX, first: false })
+}
+
+/// What the commit of region `r` left in value `v`, read after it: traced
+/// back through phis, moves and selects to the node test's results (t at
+/// dword 0 over 1, the barycentrics at 2 and 3 over 1), the hit kind's
+/// constants or the "gave up" flag's select.
+fn out_of(p: &Program, defs: &HashMap<Value, Def>, results: &[Value], v: Value, depth: u32) -> Option<Out> {
+    if depth > 12 {
+        return None;
+    }
+    let i = match defs.get(&v)? {
+        Def::Phi(b, k) => return p.blocks[*b].phis[*k].args.iter().find_map(|&a| out_of(p, defs, results, a, depth + 1)),
+        Def::Inst(b, k) => &p.blocks[*b].insts[*k],
+        Def::Input => return None,
+    };
+    let Fields::Valu(f) = &i.fields else { return None };
+    let src_value = |o: &Operand| match *o {
+        Operand::Vector { reg, .. } => i.read(Reg::V(reg)),
+        _ => None,
+    };
+    match i.name() {
+        "v_mov_b32" => out_of(p, defs, results, src_value(f.src.first()?)?, depth + 1),
+        "v_cndmask_b32" => {
+            if f.src.first() == Some(&Operand::Const(128)) && f.src.get(1) == Some(&Operand::Const(193)) {
+                return Some(Out::Zero);
+            }
+            if f.src.iter().any(|o| matches!(o, Operand::Literal(0xfe) | Operand::Literal(0xff))) {
+                return Some(Out::HitKind);
+            }
+            f.src.iter().take(2).filter_map(src_value).find_map(|x| out_of(p, defs, results, x, depth + 1))
+        }
+        "v_xor_b32" => f.src.iter().filter_map(src_value).find_map(|x| out_of(p, defs, results, x, depth + 1)).filter(|o| *o == Out::HitKind),
+        "v_mul_legacy_f32" | "v_mul_f32" => f.src.iter().filter_map(src_value).find_map(|x| match results.iter().position(|r| *r == x) {
+            Some(0) => Some(Out::RayT),
+            Some(2) => Some(Out::BaryU),
+            Some(3) => Some(Out::BaryV),
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 /// `v_nop`, `s_cbranch_scc0`, `s_cbranch_scc1`, `s_and_b32 exec_lo, exec_lo,
@@ -772,6 +1043,7 @@ fn mov(p: &Program, at: usize, to: u8, from: u8) -> Result<ir::Inst, String> {
 fn with_candidates(
     p: &Program,
     r: &Region,
+    test: &Test,
     ray: &[Src],
     base: [Src; 2],
     join: usize,
@@ -786,66 +1058,19 @@ fn with_candidates(
     let regs = registers(p);
     let doms = dominators(p);
     let first_real = |b: usize| p.blocks[b].insts.iter().find(|i| i.name() != "s_nop");
-    // The test's first block: `v_bfe_u32 _, flags, 4, 2`.
-    let is_start = |i: &ir::Inst| {
-        i.name() == "v_bfe_u32"
-            && matches!(&i.fields, Fields::Valu(v) if v.src.get(1) == Some(&Operand::Const(132)) && v.src.get(2) == Some(&Operand::Const(130)))
-    };
-    let starts: Vec<usize> = r.blocks.iter().copied().filter(|&b| first_real(b).is_some_and(is_start)).collect();
-    let [start] = starts[..] else { return Err(format!("{} candidate tests", starts.len())) };
+    let (start, end, accept, when) = (test.start, test.end, test.accept, test.when);
+    let sub: &[usize] = &test.sub;
     let Some(Fields::Valu(v)) = first_real(start).map(|i| &i.fields) else { return Err("no test".into()) };
     let flags_reg = match v.src.first().copied() {
         Some(Operand::Vector { reg, .. }) => Reg::V(reg),
         Some(Operand::Scalar { code, .. }) => Reg::S(code),
         _ => return Err("no instance flags".into()),
     };
-    // Its end: the nearest block every way from its start passes.
-    let reach_without = |skip: usize| -> HashSet<usize> {
-        let mut seen = HashSet::new();
-        let mut stack = vec![start];
-        while let Some(x) = stack.pop() {
-            if x == skip || x == r.header || !body.contains(&x) || !seen.insert(x) {
-                continue;
-            }
-            stack.extend(p.blocks[x].exit.successors());
-        }
-        seen
-    };
-    let leaves = |x: usize| {
-        let next = p.blocks[x].exit.successors();
-        next.is_empty() || next.iter().any(|s| *s == r.header || !body.contains(s))
-    };
-    let end = reach_without(usize::MAX)
-        .into_iter()
-        .filter(|&e| e != start)
-        .filter_map(|e| {
-            let w = reach_without(e);
-            (!w.iter().any(|&x| leaves(x))).then_some((w.len(), e))
-        })
-        .min()
-        .map(|x| x.1)
-        .ok_or("the test has no end")?;
-    let mut sub: Vec<usize> = reach_without(end).into_iter().collect();
-    sub.sort_unstable();
     let subset: HashSet<usize> = sub.iter().copied().collect();
-    // What it decides: `v_cndmask_b32 vD, 3, 0, vcc` (0 accepts).
-    let accept = sub
-        .iter()
-        .flat_map(|&b| &p.blocks[b].insts)
-        .find_map(|i| match &i.fields {
-            Fields::Valu(v) if i.name() == "v_cndmask_b32" && v.src.first() == Some(&Operand::Const(131)) && v.src.get(1) == Some(&Operand::Const(128)) => {
-                match v.dst {
-                    Some(Operand::Vector { reg, .. }) => Some(Reg::V(reg)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-        .ok_or("the test decides nothing")?;
     // What it reads of the walk around it.
     let from_walk = |v: &Value| matches!(defs.get(v), Some(Def::Phi(b, _)) | Some(Def::Inst(b, _)) if body.contains(b) && !subset.contains(b));
     let mut inputs: Vec<Reg> = Vec::new();
-    for &b in &sub {
+    for &b in sub {
         for i in &p.blocks[b].insts {
             for &(reg, v) in &i.reads {
                 if from_walk(&v) && !inputs.contains(&reg) {
@@ -889,10 +1114,16 @@ fn with_candidates(
             && inputs.contains(&Reg::V(t))
         {
             values.push((Reg::V(t), Cand::RayT));
-            if let Some(Known::Value(m)) = i.read(Reg::V(min)).and_then(|m| entering(m, &at_region, &mut HashSet::new())) {
-                tmin = regs.get(&m).map_or(Src::Const(0), |&r| Src::Reg(r));
-            } else if let Some(Known::Const(c)) = i.read(Reg::V(min)).and_then(|m| entering(m, &at_region, &mut HashSet::new())) {
-                tmin = Src::Const(c);
+            // (one side may be the extent, `t >= extent` refused: not a minimum)
+            let m = match i.read(Reg::V(min)).and_then(|m| entering(m, &at_region, &mut HashSet::new())) {
+                Some(Known::Value(m)) => regs.get(&m).map(|&r| Src::Reg(r)),
+                Some(Known::Const(c)) => Some(Src::Const(c)),
+                None => None,
+            };
+            if let Some(m) = m
+                && m != ray[0]
+            {
+                tmin = m;
             }
         }
     }
@@ -908,41 +1139,13 @@ fn with_candidates(
         return Err("no candidate distance".into());
     }
     // The test's reads of the structure: by the address's last step.
-    let def_inst = |v: Value| -> Option<&ir::Inst> {
-        match defs.get(&v)? {
-            Def::Inst(b, i) => Some(&p.blocks[*b].insts[*i]),
-            _ => None,
-        }
-    };
     let mut loads: HashMap<(usize, usize), Cand> = HashMap::new();
-    for &b in &sub {
+    for &b in sub {
         for (k, i) in p.blocks[b].insts.iter().enumerate() {
             if !i.name().starts_with("global_load") {
                 continue;
             }
-            let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), .. } = &i.fields else {
-                return Err(format!("a load at {:#x} without an address register", i.machine.offset));
-            };
-            let a = i.read(Reg::V(*reg)).and_then(def_inst).ok_or("a load address from no instruction")?;
-            let cand = match (a.name(), &a.fields) {
-                ("v_mov_b32", Fields::Valu(v)) => {
-                    let Some(&Operand::Scalar { code, .. }) = v.src.first() else { return Err("an instance field address".into()) };
-                    let o = a.read(Reg::S(code)).and_then(def_inst).ok_or("an instance field address from nowhere")?;
-                    let field = match (o.name(), &o.fields) {
-                        ("s_or_b32", Fields::Sop { src, .. }) => src.get(1).and_then(constant),
-                        _ => None,
-                    };
-                    match field {
-                        Some(48) => Cand::InstanceId,
-                        Some(52) => Cand::HitGroup,
-                        Some(60) => Cand::Const(0),
-                        other => return Err(format!("an instance field at {other:?}")),
-                    }
-                }
-                ("v_or_b32", Fields::Valu(v)) if v.src.first() == Some(&Operand::Const(176)) => Cand::GeometryIndex(8),
-                (n, _) => return Err(format!("a load at {:#x} from {n}", i.machine.offset)),
-            };
-            loads.insert((b, k), cand);
+            loads.insert((b, k), field_of(p, &defs, i)?);
         }
     }
     // The blocks.
@@ -1017,12 +1220,36 @@ fn with_candidates(
     new.push(block(
         vec![
             mov(p, at, EXEC, OWN_CANDIDATES)?,
-            step(p, at, NOP, vec![accept], Vec::new(), Native::Commit { query, accept, when: 0 })?,
+            step(p, at, NOP, vec![accept], Vec::new(), Native::Commit { query, accept, when })?,
         ],
         ir::Exit::Jump(walk_b),
     ));
+    // What else the code after reads of the walk's committed hit: by what the
+    // commit put there (what the test itself writes comes out of its copy).
+    let written_in_test: HashSet<Reg> = sub.iter().flat_map(|&b| &p.blocks[b].insts).flat_map(|i| i.writes.iter().map(|w| w.0)).collect();
+    let (tb, ti) = r.tests[0];
+    let results: Vec<Value> = p.blocks[tb].insts[ti].writes.iter().filter(|w| matches!(w.0, Reg::V(_))).map(|w| w.1).collect();
+    let mut extra: Vec<(Reg, Out)> = Vec::new();
+    let mut unread: Vec<Reg> = Vec::new();
+    for &(reg, v) in &u.reads {
+        if u.hits.contains(&reg) || u.distance == Some(reg) || written_in_test.contains(&reg) || !matches!(reg, Reg::V(_)) {
+            continue;
+        }
+        match out_of(p, &defs, &results, v, 0) {
+            Some(o) => extra.push((reg, o)),
+            None => unread.push(reg),
+        }
+    }
+    if !unread.is_empty() {
+        return Err(format!("what the code after reads of {unread:?} is not known (outputs found: {extra:?})"));
+    }
+    if u.hits.is_empty() && u.distance.is_none() && extra.is_empty() {
+        return Err("nothing after it reads what it found".into());
+    }
+    note(format!("native trace: region {:#x} gives back {extra:?} besides hit words {:?} and distance {:?}", r.offset, u.hits, u.distance));
     let mut end_writes: Vec<Reg> = u.hits.clone();
     end_writes.extend(u.distance);
+    end_writes.extend(extra.iter().map(|e| e.0));
     new.push(block(
         vec![
             mov(p, at, EXEC, OWN_SAVED)?,
@@ -1032,7 +1259,7 @@ fn with_candidates(
                 NOP,
                 vec![Reg::S(OWN_TRACED)],
                 end_writes,
-                Native::End { query, traced: Reg::S(OWN_TRACED), hits: u.hits.clone(), distance: u.distance, all_hit },
+                Native::End { query, traced: Reg::S(OWN_TRACED), hits: u.hits.clone(), distance: u.distance, extra: extra.clone(), all_hit },
             )?,
         ],
         ir::Exit::Jump(join),
@@ -1044,7 +1271,7 @@ fn with_candidates(
             clone_of.get(&t).copied().ok_or_else(|| "the test leaves another way".into())
         }
     };
-    for &b in &sub {
+    for &b in sub {
         let mut c = p.blocks[b].clone();
         for (k, i) in c.insts.iter_mut().enumerate() {
             if let Some(&cand) = loads.get(&(b, k)) {
@@ -1538,30 +1765,72 @@ mod tests {
                     if !detail.as_deref().is_some_and(|d| name.starts_with(d)) {
                         continue;
                     }
-                    // Each output: where the region defines it, where it is read.
-                    for &(reg, v) in &r.outputs {
-                        let mut def = String::new();
-                        let mut uses = Vec::new();
-                        for block in &p.blocks {
-                            for phi in &block.phis {
-                                if phi.value == v {
-                                    def = format!("phi@{:#x}", block.offset);
-                                }
-                                if phi.args.contains(&v) {
-                                    uses.push(format!("phi@{:#x}", block.offset));
-                                }
+                    // What the code after reads of it as an operand (not the
+                    // old value a lane-masked write keeps): register, first
+                    // reader, its offset.
+                    let body: std::collections::HashSet<usize> = r.blocks.iter().copied().collect();
+                    let doms = super::dominators(&p);
+                    let mut made: std::collections::HashMap<crate::ir::Value, crate::ir::Reg> = Default::default();
+                    for &b in &r.blocks {
+                        for ph in &p.blocks[b].phis {
+                            made.insert(ph.value, ph.reg);
+                        }
+                        for i in &p.blocks[b].insts {
+                            for &(reg, v) in &i.writes {
+                                made.insert(v, reg);
                             }
-                            for inst in &block.insts {
-                                if inst.write(reg) == Some(v) {
-                                    def = format!("{}@{:#x}", inst.name(), inst.machine.offset);
+                        }
+                    }
+                    let join = r.exits.first().map(|e| e.1).unwrap_or(0);
+                    let mut walk = join;
+                    for _ in 0..8 {
+                        let jb = &p.blocks[walk];
+                        if jb.insts.iter().all(|i| matches!(i.name(), "s_branch" | "s_nop"))
+                            && let crate::ir::Exit::Jump(n) = jb.exit
+                        {
+                            walk = n;
+                        } else {
+                            break;
+                        }
+                    }
+                    for ph in &p.blocks[walk].phis {
+                        if ph.args.iter().any(|a| made.contains_key(a)) {
+                            made.insert(ph.value, ph.reg);
+                        }
+                    }
+                    let mut seen: Vec<crate::ir::Reg> = Vec::new();
+                    let mut order: Vec<usize> = (0..p.blocks.len()).filter(|&b| doms[b].contains(&walk) && !body.contains(&b)).collect();
+                    order.sort_by_key(|&b| p.blocks[b].offset);
+                    for b in order {
+                        for i in &p.blocks[b].insts {
+                            let explicit: Vec<crate::ir::Reg> = {
+                                let mut v = Vec::new();
+                                let mut op = |o: &crate::gfx10::Operand| match *o {
+                                    crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).for_each(|k| v.push(crate::ir::Reg::V(reg + k))),
+                                    crate::gfx10::Operand::Scalar { code, dwords } => (0..dwords).for_each(|k| v.push(crate::ir::Reg::S(code + k))),
+                                    _ => {}
+                                };
+                                match &i.fields {
+                                    crate::gfx10::Fields::Valu(x) => x.src.iter().for_each(&mut op),
+                                    crate::gfx10::Fields::Sop { src, .. } => src.iter().for_each(&mut op),
+                                    crate::gfx10::Fields::Flat { addr, data, .. } => addr.iter().chain(data.iter()).for_each(&mut op),
+                                    crate::gfx10::Fields::Ds { addr, data, .. } => addr.iter().chain(data.iter()).for_each(&mut op),
+                                    crate::gfx10::Fields::Buffer { addr, data, .. } => std::iter::once(addr).chain(data.iter()).for_each(&mut op),
+                                    crate::gfx10::Fields::Image { addr, .. } => addr.iter().for_each(&mut op),
+                                    _ => {}
                                 }
-                                if inst.reads.contains(&(reg, v)) {
-                                    uses.push(format!("{}@{:#x}", inst.name(), inst.machine.offset));
+                                v
+                            };
+                            for reg in explicit {
+                                if let Some(x) = i.read(reg)
+                                    && made.contains_key(&x)
+                                    && !seen.contains(&reg)
+                                {
+                                    seen.push(reg);
+                                    println!("        read after: {reg:?} by {} at {:#x}", i.name(), i.machine.offset);
                                 }
                             }
                         }
-                        uses.truncate(6);
-                        println!("        {reg:?} {v:?} defined {def}, read {}", uses.join(" "));
                     }
                 }
             }

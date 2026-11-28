@@ -621,6 +621,19 @@ impl Shader {
         self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[query])
     }
 
+    /// `CommittedTriangleBarycentrics()[component]`.
+    pub fn ray_query_committed_barycentric(&mut self, block: usize, query: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[query, c])
+    }
+
+    /// `CommittedTriangleFrontFace()`.
+    pub fn ray_query_committed_front_face(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[query])
+    }
+
     /// `CommitNonOpaqueTriangleHit()`.
     pub fn ray_query_commit(&mut self, block: usize, query: V) {
         let void = self.t.void;

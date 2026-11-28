@@ -466,7 +466,7 @@ fn say() {
         *last = (frame, now);
     }
     tracing::info!(
-        "native ray-tracing builds (VICTORY_BVH_NATIVE): bottom {} built, {} left out (no host copy of a geometry); top {} built, {} instances given, {} left out (unknown bottom structure); {} failed; {} triangles; {} MB of structures",
+        "native ray-tracing builds (VICTORY_BVH_NATIVE): bottom {} built, {} left out (no host copy of a geometry); top {} built, {} instances given, {} inactive (unknown bottom structure); {} failed; {} triangles; {} MB of structures",
         g(0),
         g(2),
         g(1),
@@ -755,15 +755,15 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                 let mut kept: Vec<u8> = Vec::with_capacity(instances.len());
                 for chunk in instances.chunks_exact(64) {
                     let at = u64::from_le_bytes(chunk[56..64].try_into().unwrap_or_default());
-                    match resolve(state, at) {
-                        Some(ours) => {
-                            kept.extend_from_slice(&chunk[..56]);
-                            kept.extend_from_slice(&ours.to_le_bytes());
-                        }
-                        None => {
-                            STATS[5].fetch_add(1, Relaxed);
-                        }
-                    }
+                    // An instance whose bottom structure is not ours stays, inactive (no
+                    // structure): the instances keep the title's numbers
+                    // (`CommittedInstanceIndex` of the walks that give them back).
+                    let ours = resolve(state, at).unwrap_or_else(|| {
+                        STATS[5].fetch_add(1, Relaxed);
+                        0
+                    });
+                    kept.extend_from_slice(&chunk[..56]);
+                    kept.extend_from_slice(&ours.to_le_bytes());
                 }
                 let n = (kept.len() / 64) as u32;
                 let address = if n == 0 {

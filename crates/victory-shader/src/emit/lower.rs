@@ -6344,6 +6344,8 @@ impl<'a> Lower<'a> {
                         }
                         Cand::InstanceId => self.s.ray_query_candidate(c, q, 202),
                         Cand::HitGroup => self.s.ray_query_candidate(c, q, 214),
+                        Cand::PrimitiveIndex => self.s.ray_query_candidate(c, q, 204),
+                        Cand::InstanceIndex => self.s.ray_query_candidate(c, q, 201),
                         Cand::GeometryIndex(shift) => {
                             let g = self.s.ray_query_candidate(c, q, 203);
                             let by = self.s.m.i32(u32::from(shift));
@@ -6386,7 +6388,7 @@ impl<'a> Lower<'a> {
                 self.end_guarded(at, &[]);
                 Ok(())
             }
-            Native::End { query, traced, hits, distance, all_hit } => {
+            Native::End { query, traced, hits, distance, extra, all_hit } => {
                 let guard = self.guard(b, i)?;
                 let v = inst.read(*traced).ok_or(NO_VALUE)?;
                 let &m = self.x.st.masks.get(&v).ok_or(LANE_MASK)?;
@@ -6395,7 +6397,7 @@ impl<'a> Lower<'a> {
                     cond = self.s.m.bin(self.cur, Bin::And, cond, g);
                 }
                 let mut olds = Vec::new();
-                for &r in hits.iter().chain(distance) {
+                for &r in hits.iter().chain(distance).chain(extra.iter().map(|e| &e.0)) {
                     olds.push(self.i32_of(inst.read(r).ok_or(NO_VALUE)?)?);
                 }
                 let q = self.native_query(*query);
@@ -6414,11 +6416,32 @@ impl<'a> Lower<'a> {
                 for &old in &olds[..hits.len()] {
                     news.push((self.s.m.select(c, yes, one, old), old));
                 }
+                let i32t = self.s.t.i32;
                 if distance.is_some() {
-                    let i32t = self.s.t.i32;
                     let bits = self.s.m.cast(c, Cast::Bitcast, t, i32t);
                     let old = olds[hits.len()];
                     news.push((self.s.m.select(c, yes, bits, old), old));
+                }
+                let first_extra = hits.len() + usize::from(distance.is_some());
+                for (k, &(_, what)) in extra.iter().enumerate() {
+                    let old = olds[first_extra + k];
+                    let x = match what {
+                        crate::traversal::Out::RayT => self.s.m.cast(c, Cast::Bitcast, t, i32t),
+                        crate::traversal::Out::BaryU | crate::traversal::Out::BaryV => {
+                            let component = u8::from(what == crate::traversal::Out::BaryV);
+                            let f = self.s.ray_query_committed_barycentric(c, q, component);
+                            self.s.m.cast(c, Cast::Bitcast, f, i32t)
+                        }
+                        crate::traversal::Out::HitKind => {
+                            let front = self.s.ray_query_committed_front_face(c, q);
+                            let (fe, ff) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+                            self.s.m.select(c, front, fe, ff)
+                        }
+                        crate::traversal::Out::Zero => self.s.m.i32(0),
+                    };
+                    // ("gave up" is 0 for every lane that walked, hit or not)
+                    let x = if what == crate::traversal::Out::Zero { x } else { self.s.m.select(c, yes, x, old) };
+                    news.push((x, old));
                 }
                 // Counted per wave: lanes that hit.
                 let (first, lanes_hit) = (self.s.wave_first(c), self.s.wave_count(c, yes));
@@ -6426,7 +6449,7 @@ impl<'a> Lower<'a> {
                 self.s.native_count(self.cur, word, 3, lanes_hit);
                 self.end_guarded(counting, &[]);
                 let out = self.end_guarded(at, &news);
-                for (&r, &x) in hits.iter().chain(distance).zip(&out) {
+                for (&r, &x) in hits.iter().chain(distance).chain(extra.iter().map(|e| &e.0)).zip(&out) {
                     let w = inst.write(r).ok_or(NO_VALUE)?;
                     self.vals.insert(w, Val::I32(x));
                 }
@@ -6454,6 +6477,8 @@ impl<'a> Lower<'a> {
                 let x = match *what {
                     Cand::InstanceId => self.s.ray_query_candidate(c, q, 208),
                     Cand::HitGroup => self.s.ray_query_candidate(c, q, 215),
+                    Cand::PrimitiveIndex => self.s.ray_query_candidate(c, q, 210),
+                    Cand::InstanceIndex => self.s.ray_query_candidate(c, q, 207),
                     Cand::GeometryIndex(shift) => {
                         let g = self.s.ray_query_candidate(c, q, 209);
                         let by = self.s.m.i32(u32::from(shift));
