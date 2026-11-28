@@ -90,6 +90,9 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+/// Native ray-tracing builds (local, `VICTORY_BVH_NATIVE=1`).
+#[cfg(windows)]
+pub mod native_rt;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
