@@ -67,6 +67,86 @@ struct Native {
     buffer: ID3D12Resource,
     size: u64,
     gpu: u64,
+    /// Its place in a pool chunk ([`Pool`]), if it has one.
+    slot: Option<Slot>,
+}
+
+/// A place in a chunk of the structures' pool: chunk, offset, size class.
+#[derive(Clone, Copy)]
+struct Slot {
+    chunk: usize,
+    offset: u64,
+    class: u32,
+}
+
+/// The bytes of a chunk of the structures' pool.
+const CHUNK: u64 = 256 << 20;
+/// The smallest place in a chunk (a class is a power of two from here).
+const LEAST: u64 = 64 << 10;
+
+/// Structures' memory in big buffers, so that a new structure (some 200 a
+/// second while the world streams in) is no buffer of its own to make: places
+/// by power-of-two size class, given back a few frames after their structure
+/// moved (what is in flight may still read the old one).
+#[derive(Default)]
+struct Pool {
+    chunks: Vec<(ID3D12Resource, u64)>,
+    /// The first byte no place of the last chunk has yet.
+    end: u64,
+    free: Vec<Vec<(usize, u64)>>,
+    /// Places given back, free from this frame on.
+    later: Vec<(u64, Slot)>,
+}
+
+impl Pool {
+    fn class(size: u64) -> u32 {
+        size.max(LEAST).next_power_of_two().trailing_zeros() - LEAST.trailing_zeros()
+    }
+
+    /// A place of at least `size` bytes: its buffer, GPU address and slot. None past a chunk's
+    /// size (such a structure has a buffer of its own).
+    fn take(&mut self, device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, u64, Slot)> {
+        let frame = crate::frame::current();
+        let (free, later) = (&mut self.free, &mut self.later);
+        later.retain(|&(at, slot)| {
+            if at > frame {
+                return true;
+            }
+            let class = slot.class as usize;
+            if free.len() <= class {
+                free.resize_with(class + 1, Vec::new);
+            }
+            free[class].push((slot.chunk, slot.offset));
+            false
+        });
+        let class = Self::class(size);
+        let bytes = LEAST << class;
+        if bytes > CHUNK {
+            return None;
+        }
+        let (chunk, offset) = match self.free.get_mut(class as usize).and_then(Vec::pop) {
+            Some(place) => place,
+            None => {
+                if self.chunks.is_empty() || self.end + bytes > CHUNK {
+                    let made = buffer(device, CHUNK, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { made.GetGPUVirtualAddress() };
+                    self.chunks.push((made, gpu));
+                    self.end = 0;
+                }
+                let place = (self.chunks.len() - 1, self.end);
+                self.end += bytes;
+                place
+            }
+        };
+        let (buffer, gpu) = &self.chunks[chunk];
+        Some((buffer.clone(), gpu + offset, Slot { chunk, offset, class }))
+    }
+
+    /// `slot` is free again once the frames in flight are done with it.
+    fn give_back(&mut self, slot: Slot) {
+        self.later.push((crate::frame::current() + 4, slot));
+    }
 }
 
 #[derive(Default)]
@@ -80,6 +160,7 @@ struct State {
     /// own, so that they run side by side), and the structures they build.
     scratch_used: u64,
     batch: HashSet<u64>,
+    pool: Pool,
     /// Top-level structures shaders can find (phase 2.2): at most
     /// `NATIVE_SCENES`, in the lookup table's order.
     scenes: Vec<Scene>,
@@ -501,15 +582,27 @@ fn structure(state: &mut State, device: &ID3D12Device, host: &HostList, dest: u6
     {
         return Some(n.gpu);
     }
-    let size = size.next_multiple_of(64 << 10);
-    let made = buffer(device, size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
-    // SAFETY: a live buffer.
-    let gpu = unsafe { made.GetGPUVirtualAddress() };
-    STATS[7].fetch_add(size, Relaxed);
-    if let Some(old) = state.structures.insert(dest, Native { buffer: made, size, gpu }) {
+    let native = match state.pool.take(device, size) {
+        Some((buffer, gpu, slot)) => Native { buffer, size: LEAST << slot.class, gpu, slot: Some(slot) },
+        None => {
+            let size = size.next_multiple_of(64 << 10);
+            let made = buffer(device, size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { made.GetGPUVirtualAddress() };
+            Native { buffer: made, size, gpu, slot: None }
+        }
+    };
+    let gpu = native.gpu;
+    STATS[7].fetch_add(native.size, Relaxed);
+    if let Some(old) = state.structures.insert(dest, native) {
         STATS[7].fetch_sub(old.size, Relaxed);
-        host.keep(&old.buffer);
-        crate::host::retire_resource(old.buffer);
+        match old.slot {
+            Some(slot) => state.pool.give_back(slot),
+            None => {
+                host.keep(&old.buffer);
+                crate::host::retire_resource(old.buffer);
+            }
+        }
     }
     Some(gpu)
 }

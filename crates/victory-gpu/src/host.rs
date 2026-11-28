@@ -9818,7 +9818,37 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
 
 /// The swap chain's flags for [`tearing`].
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
-    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let flags = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+    if frame_latency().is_some() { flags | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT } else { flags }
+}
+
+/// `VICTORY_FRAME_LATENCY=<1..3>` (local): the swap chain keeps at most that many frames
+/// queued, and the title's wait for the flip before each present waits for room
+/// ([`wait_for_frame_room`]). Unset: DXGI's three and no wait, as before. Behind a busy
+/// card the title otherwise ran up to three frames ahead of the screen (its frame
+/// interval's period is 3), and the picture came 100 ms and more behind the sound.
+pub(crate) fn frame_latency() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_FRAME_LATENCY").ok()?.trim().parse::<u32>().ok().filter(|n| (1..=3).contains(n))?;
+        tracing::info!(frames = n, "VICTORY_FRAME_LATENCY: frames queued for the screen at most");
+        Some(n)
+    })
+}
+
+/// The swap chain's frame latency waitable object ([`frame_latency`]), 0 before there is one.
+static FRAME_ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Waits (at most 100 ms) until the swap chain has room for another frame
+/// ([`frame_latency`]); at once without one.
+pub(crate) fn wait_for_frame_room() {
+    let handle = FRAME_ROOM.load(std::sync::atomic::Ordering::Relaxed);
+    if handle == 0 {
+        return;
+    }
+    let _waited = crate::timeline::span("the screen's queue is full");
+    // SAFETY: the swap chain's waitable object, alive while the swap chain is.
+    unsafe { windows_sys::Win32::System::Threading::WaitForSingleObjectEx(handle as _, 100, 1) };
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10753,6 +10783,18 @@ impl Host {
                     factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
                 ),
             } };
+            if let Some(n) = frame_latency()
+                && let Ok(chain) = swap_chain.cast::<IDXGISwapChain2>()
+            {
+                match chain.SetMaximumFrameLatency(n) {
+                    Ok(()) => {
+                        let room = chain.GetFrameLatencyWaitableObject();
+                        FRAME_ROOM.store(room.0 as usize, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(frames = n, "the swap chain keeps few frames queued");
+                    }
+                    Err(e) => tracing::warn!(error = %e, "no frame latency limit"),
+                }
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
