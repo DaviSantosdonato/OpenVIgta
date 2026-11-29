@@ -586,7 +586,7 @@ fn pointer_base(p: &Program, r: &Region) -> Option<((Reg, Option<Known>), (Reg, 
             }
             found
         };
-        let known = |n: u8| {
+        let known = |n: u16| {
             let reg = Reg::V(n);
             (reg, shl.read(reg).and_then(|x| entering(x, &at, &mut HashSet::new())).or_else(|| on_entry(reg)))
         };
@@ -1040,7 +1040,7 @@ fn of_code(p: &Program, defs: &HashMap<Value, Def>, v: Value) -> bool {
 fn operands(i: &ir::Inst) -> Vec<Reg> {
     let mut v = Vec::new();
     let mut op = |o: &Operand| match *o {
-        Operand::Vector { reg, dwords } => (0..dwords).for_each(|k| v.push(Reg::V(reg + k))),
+        Operand::Vector { reg, dwords } => (0..dwords).for_each(|k| v.push(Reg::V(reg + u16::from(k)))),
         Operand::Scalar { code, dwords } => (0..dwords).for_each(|k| v.push(Reg::S(code + k))),
         _ => {}
     };
@@ -1109,7 +1109,7 @@ fn field_of(p: &Program, defs: &HashMap<Value, Def>, load: &ir::Inst) -> Result<
                 consts.push(c);
             }
             match **o {
-                Operand::Vector { reg, dwords } => (0..dwords).filter_map(|k| i.read(Reg::V(reg + k))).for_each(|x| stack.push((x, depth + 1))),
+                Operand::Vector { reg, dwords } => (0..dwords).filter_map(|k| i.read(Reg::V(reg + u16::from(k)))).for_each(|x| stack.push((x, depth + 1))),
                 Operand::Scalar { code, dwords } if code < 106 => {
                     (0..dwords).filter_map(|k| i.read(Reg::S(code + k))).for_each(|x| stack.push((x, depth + 1)))
                 }
@@ -1422,7 +1422,7 @@ fn with_candidates(
             && let Fields::Image { data: Operand::Vector { reg: d, .. }, .. } = &i.fields
         {
             for k in 0..4u8 {
-                if let Some(v) = i.write(Reg::V(d + k)) {
+                if let Some(v) = i.write(Reg::V(*d + u16::from(k))) {
                     results.insert(v, k);
                 }
             }
@@ -1946,7 +1946,7 @@ pub fn regions(p: &Program) -> Vec<Region> {
             for a in addr {
                 if let Operand::Vector { reg, dwords } = *a {
                     for k in 0..dwords {
-                        let reg = Reg::V(reg + k);
+                        let reg = Reg::V(reg + u16::from(k));
                         r.ray.push((reg, test.read(reg).and_then(entering).or_else(|| on_entry(reg))));
                     }
                 }
@@ -2159,7 +2159,7 @@ mod tests {
                             let explicit: Vec<crate::ir::Reg> = {
                                 let mut v = Vec::new();
                                 let mut op = |o: &crate::gfx10::Operand| match *o {
-                                    crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).for_each(|k| v.push(crate::ir::Reg::V(reg + k))),
+                                    crate::gfx10::Operand::Vector { reg, dwords } => (0..dwords).for_each(|k| v.push(crate::ir::Reg::V(reg + u16::from(k)))),
                                     crate::gfx10::Operand::Scalar { code, dwords } => (0..dwords).for_each(|k| v.push(crate::ir::Reg::S(code + k))),
                                     _ => {}
                                 };
