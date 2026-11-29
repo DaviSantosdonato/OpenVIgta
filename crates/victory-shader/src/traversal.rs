@@ -300,7 +300,7 @@ pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader && !skipped(k)).map(|k| format!("{:#x}", k.header)).collect();
     let mode = native_trace_mode();
     (mode != 0 && !headers.is_empty())
-        .then(|| format!("native trace {mode} flags {:?} regions {} v9 vertices", flag_override(), headers.join(",")).into_bytes())
+        .then(|| format!("native trace {mode} flags {:?} regions {} v10 snorm vertices", flag_override(), headers.join(",")).into_bytes())
 }
 
 thread_local! {

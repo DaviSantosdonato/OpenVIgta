@@ -6696,10 +6696,40 @@ impl<'a> Lower<'a> {
         let six = k_(self, 6);
         let three = self.s.m.cmp(c, pred::EQ, vertex_format, six);
         let z = self.s.m.select(c, three, xyz[2], zero);
-        let mut p = [self.as_float(xyz[0]), self.as_float(xyz[1]), self.as_float(z)];
+        let floats = [self.as_float(xyz[0]), self.as_float(xyz[1]), self.as_float(z)];
+        // Four 16-bit values (R16G16B16A16_SNORM 13, _UNORM 11: what the
+        // host reads the title's format 16 at a stride of 8 as): x, y in the
+        // first dword, z in the low half of the second.
+        let (f32t, i32t) = (self.s.t.f32, self.s.t.i32);
+        let halves = [(xyz[0], false), (xyz[0], true), (xyz[1], false)];
+        let mut snorm = [zero; 3];
+        let mut unorm = [zero; 3];
+        for (k, &(dword, high)) in halves.iter().enumerate() {
+            let k16b = k_(self, 16);
+            let up = if high { dword } else { self.s.m.bin(c, Bin::Shl, dword, k16b) };
+            let signed = self.s.m.bin(c, Bin::AShr, up, k16b);
+            let plain = self.s.m.bin(c, Bin::LShr, up, k16b);
+            let (sf, uf) = (self.s.m.cast(c, Cast::SiToFp, signed, f32t), self.s.m.cast(c, Cast::UiToFp, plain, f32t));
+            let (ks, ku, m1) = (self.s.m.f32((1.0f32 / 32767.0).to_bits()), self.s.m.f32((1.0f32 / 65535.0).to_bits()), self.s.m.f32((-1.0f32).to_bits()));
+            let sf = self.s.m.bin(c, Bin::Mul, sf, ks);
+            let below = self.s.m.cmp(c, pred::OLT, sf, m1);
+            snorm[k] = self.s.m.select(c, below, m1, sf);
+            unorm[k] = self.s.m.bin(c, Bin::Mul, uf, ku);
+        }
+        let _ = i32t;
+        let (k13, k11) = (k_(self, 13), k_(self, 11));
+        let is_snorm = self.s.m.cmp(c, pred::EQ, vertex_format, k13);
+        let is_unorm = self.s.m.cmp(c, pred::EQ, vertex_format, k11);
+        let mut p = [zero; 3];
+        for k in 0..3 {
+            let x = self.s.m.select(c, is_unorm, unorm[k], floats[k]);
+            p[k] = self.s.m.select(c, is_snorm, snorm[k], x);
+        }
         // The geometry's transform (3x4, rows), if it has one.
         let any = self.s.m.bin(c, Bin::Or, tf_lo, tf_hi);
         let moved = self.s.m.cmp(c, pred::NE, any, zero);
+        // (as integers before the guard: the way around it takes them)
+        let plain: Vec<V> = p.iter().map(|&x| self.as_int(x)).collect();
         let moving = self.begin_guarded(Some(moved));
         let mut m: Vec<V> = Vec::with_capacity(12);
         for row in 0..3u32 {
@@ -6719,7 +6749,6 @@ impl<'a> Lower<'a> {
             *out = acc;
         }
         let ints: Vec<V> = q3.iter().map(|&x| self.as_int(x)).collect();
-        let plain: Vec<V> = p.iter().map(|&x| self.as_int(x)).collect();
         let pairs: Vec<(V, V)> = ints.into_iter().zip(plain).collect();
         let moved = self.end_guarded(moving, &pairs);
         p = [moved[0], moved[1], moved[2]];

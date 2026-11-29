@@ -192,7 +192,36 @@ struct State {
     tables: Option<(ID3D12Resource, usize)>,
     table_now: u32,
     tables_stale: bool,
+    /// Local diagnostics ([`sample_vertices`]).
+    readback: Option<Readback>,
 }
+
+/// What the host copies hold of new bottom builds' vertices, copied in
+/// their lists beside the builds and read here once the card has run them
+/// (`VICTORY_RT_GEOMETRY_CHECK=1`).
+struct Readback {
+    buffer: ID3D12Resource,
+    data: usize,
+    used: u64,
+    seen: HashSet<u64>,
+    samples: Vec<Sample>,
+    /// Vertices sampled, by largest extent: < 10, < 100, < 1000, < 10000,
+    /// more; with a value not finite.
+    buckets: [u64; 6],
+    told: u32,
+}
+
+struct Sample {
+    dest: u64,
+    format: u32,
+    stride: u64,
+    vertices: u64,
+    at: u64,
+    when: std::time::Instant,
+}
+
+const READBACK_BYTES: u64 = 64 << 20;
+const SAMPLE_BYTES: u64 = 256 << 10;
 
 /// The geometry pool's bytes (`victory_shader::emit::Shader::native_geometry`):
 /// append-only, so that what a dispatch in flight reads stays.
@@ -423,6 +452,175 @@ fn short_out() -> bool {
 /// Bottom structures left out of the full geometry pool.
 static POOL_FULL: AtomicU64 = AtomicU64::new(0);
 
+/// With `VICTORY_RT_GEOMETRY_CHECK=1`, the first time the title builds at
+/// `dest`: up to [`SAMPLE_BYTES`] of each geometry's vertices as its host
+/// copy holds them, copied in `list` (where the build reads them) into the
+/// readback buffer, for [`read_samples`].
+fn sample_vertices(state: &mut State, device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4, dest: u64, geometries: &[Geometry]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RT_GEOMETRY_CHECK").is_some_and(|v| v == "1")) {
+        return;
+    }
+    if state.readback.is_none() {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: READBACK_BYTES,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation and mapping of a readback buffer.
+        let ok = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made) }.is_ok();
+        let Some(buffer) = made.filter(|_| ok) else { return };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a readback buffer, mapped for the run.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+            return;
+        }
+        state.readback = Some(Readback { buffer, data: data as usize, used: 0, seen: HashSet::new(), samples: Vec::new(), buckets: [0; 6], told: 0 });
+    }
+    let Some(rb) = state.readback.as_mut() else { return };
+    if !rb.seen.insert(dest) {
+        return;
+    }
+    for g in geometries {
+        let size = bytes_of(g.vertex_format);
+        if g.vertex_stride < size || g.vertex_count == 0 {
+            continue;
+        }
+        let Some(shadow) = crate::shadow::find(g.vertex_start, 1) else { continue };
+        let whole = u64::from(g.vertex_count - 1) * g.vertex_stride + size;
+        let len = whole.min(SAMPLE_BYTES).min(shadow.left(g.vertex_start));
+        let vertices = if len < size { 0 } else { (len - size) / g.vertex_stride + 1 };
+        if vertices == 0 || rb.used + len > READBACK_BYTES {
+            continue;
+        }
+        // SAFETY: both buffers live; the ranges inside them.
+        unsafe { list.CopyBufferRegion(&rb.buffer, rb.used, &shadow.buffer, shadow.offset(g.vertex_start), len) };
+        rb.samples.push(Sample { dest, format: g.vertex_format, stride: g.vertex_stride, vertices, at: rb.used, when: std::time::Instant::now() });
+        rb.used = (rb.used + len).next_multiple_of(16);
+    }
+}
+
+/// An IEEE half float's value.
+fn half_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let bits = match (exp, frac) {
+        (0, 0) => sign << 31,
+        (0, f) => {
+            // (subnormal)
+            let v = f as f32 / 1024.0 * 2f32.powi(-14);
+            return if sign == 1 { -v } else { v };
+        }
+        (31, 0) => sign << 31 | 0x7f80_0000,
+        (31, f) => sign << 31 | 0x7f80_0000 | f << 13,
+        (e, f) => sign << 31 | (e + 112) << 23 | f << 13,
+    };
+    f32::from_bits(bits)
+}
+
+/// The samples of [`sample_vertices`] old enough that the card has run
+/// their lists: their vertices' bounds, counted and the odd ones told.
+fn read_samples(state: &mut State) {
+    let Some(rb) = state.readback.as_mut() else { return };
+    let ready: Vec<Sample> = {
+        let (old, young): (Vec<Sample>, Vec<Sample>) = std::mem::take(&mut rb.samples).into_iter().partition(|s| s.when.elapsed().as_secs() >= 20);
+        rb.samples = young;
+        old
+    };
+    for s in &ready {
+        let three = s.format == DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
+        let (mut lo, mut hi, mut finite) = ([f32::MAX; 3], [f32::MIN; 3], true);
+        for v in 0..s.vertices {
+            let o = (s.at + v * s.stride) as usize;
+            // SAFETY: inside the mapped readback buffer (the sample's bytes).
+            let f = |k: usize| unsafe { std::ptr::read_unaligned((rb.data + o + 4 * k) as *const f32) };
+            // SAFETY: as above.
+            let h = |k: usize| unsafe { std::ptr::read_unaligned((rb.data + o + 2 * k) as *const u16) };
+            let p = match DXGI_FORMAT(s.format as i32) {
+                DXGI_FORMAT_R16G16B16A16_SNORM => [0, 1, 2].map(|k| (f32::from(h(k) as i16) / 32767.0).max(-1.0)),
+                DXGI_FORMAT_R16G16B16A16_UNORM => [0, 1, 2].map(|k| f32::from(h(k)) / 65535.0),
+                DXGI_FORMAT_R16G16B16A16_FLOAT => [0, 1, 2].map(|k| half_to_f32(h(k))),
+                _ => [f(0), f(1), if three { f(2) } else { 0.0 }],
+            };
+            for k in 0..3 {
+                if !p[k].is_finite() {
+                    finite = false;
+                    continue;
+                }
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        // (format 16 at stride 8: its bytes as four 16-bit values, half
+        // floats or normalized, and raw)
+        if s.format == DXGI_FORMAT_R32G32_FLOAT.0 as u32 && rb.told < 60 {
+            // SAFETY: inside the mapped readback buffer (the sample's bytes).
+            let h = |v: u64, k: u64| unsafe { std::ptr::read_unaligned((rb.data + (s.at + v * s.stride + 2 * k) as usize) as *const u16) };
+            let n = s.vertices.min(4096);
+            let (mut hl, mut hh, mut nl, mut nh) = ([f32::MAX; 4], [f32::MIN; 4], [f32::MAX; 4], [f32::MIN; 4]);
+            for v in 0..n {
+                for k in 0..4u64 {
+                    let x = h(v, k);
+                    let half = half_to_f32(x);
+                    let norm = (f32::from(x as i16) / 32767.0).max(-1.0);
+                    let k = k as usize;
+                    if half.is_finite() {
+                        hl[k] = hl[k].min(half);
+                        hh[k] = hh[k].max(half);
+                    }
+                    nl[k] = nl[k].min(norm);
+                    nh[k] = nh[k].max(norm);
+                }
+            }
+            let raw: Vec<String> = (0..s.vertices.min(4)).map(|v| format!("{:04x} {:04x} {:04x} {:04x}", h(v, 0), h(v, 1), h(v, 2), h(v, 3))).collect();
+            rb.told += 1;
+            tracing::info!(
+                "geometry check, format 16 at stride {} as 16-bit values: {:#x} ({} vertices): as half floats {hl:?}..{hh:?}; as snorm {nl:?}..{nh:?}; first vertices {}",
+                s.stride,
+                s.dest,
+                s.vertices,
+                raw.join(" | ")
+            );
+        }
+        let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
+        let bucket = match extent {
+            e if e < 10.0 => 0,
+            e if e < 100.0 => 1,
+            e if e < 1000.0 => 2,
+            e if e < 10000.0 => 3,
+            _ => 4,
+        };
+        rb.buckets[bucket] += 1;
+        if !finite {
+            rb.buckets[5] += 1;
+        }
+        if (bucket >= 3 || !finite) && rb.told < 30 && s.format != DXGI_FORMAT_R32G32_FLOAT.0 as u32 {
+            rb.told += 1;
+            tracing::info!(
+                "geometry check, as the card has it: bottom structure {:#x}: format {} stride {} ({} vertices sampled), bounds {lo:?}..{hi:?}{}",
+                s.dest,
+                s.format,
+                s.stride,
+                s.vertices,
+                if finite { "" } else { ", values not finite" }
+            );
+        }
+    }
+    if !ready.is_empty() {
+        let b = rb.buckets;
+        tracing::info!(
+            "geometry check, as the card has it (VICTORY_RT_GEOMETRY_CHECK): geometries sampled by extent <10 {}, <100 {}, <1000 {}, <10000 {}, more {}; {} with values not finite; {} waiting, {} MB of the readback used",
+            b[0], b[1], b[2], b[3], b[4], b[5], rb.samples.len(), rb.used >> 20
+        );
+    }
+}
+
 /// The pool entry of the bottom structure the title's `at` names (0: none).
 fn geometry_of(state: &State, mut at: u64) -> u32 {
     for _ in 0..4 {
@@ -561,7 +759,10 @@ fn say() {
     *said = Some(std::time::Instant::now());
     if victory_shader::traversal::native_trace_mode() != 0 {
         let a = |i: usize| ASKED[i].load(Relaxed);
-        let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = guard.as_mut() {
+            read_samples(state);
+        }
         if let Some(state) = guard.as_ref() {
             let mut c = [0u32; 7];
             if let Some((_, _, data)) = &state.counters {
@@ -661,6 +862,35 @@ pub fn builds(list: *const Object, builds: Vec<Build>) -> bool {
 /// included where the list is recorded at once), in [`record`], and in it finding host
 /// copies, refreshing them, asking for prebuild sizes.
 static CPU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A geometry as its vertices are read: the title's format 16
+/// (R32G32_FLOAT) at a stride of 8 holds four 16-bit normalized values (its
+/// bytes, read back from the card, are box-shaped as SNORM16 and noise as
+/// floats), read as `VICTORY_BVH_NATIVE_FORMAT16` (a DXGI number; 13,
+/// R16G16B16A16_SNORM, unless set); a stride's bit 15 is a flag of the
+/// title's (such a geometry shares its sibling's vertices at its stride).
+fn as_read(g: &Geometry) -> Geometry {
+    static F16: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let f16 = *F16.get_or_init(|| std::env::var("VICTORY_BVH_NATIVE_FORMAT16").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(13));
+    static SEEN: Mutex<Option<HashMap<(u32, u64), u64>>> = Mutex::new(None);
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        *seen.entry((g.vertex_format, g.vertex_stride)).or_default() += 1;
+        if TOLD.fetch_add(1, Relaxed) % 20000 == 0 {
+            let mut all: Vec<_> = seen.iter().map(|(k, v)| (*k, *v)).collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            tracing::info!("native builds: geometries by (vertex format, stride) as the title gives them: {all:?}");
+        }
+    }
+    let mut g = *g;
+    g.vertex_stride &= !0x8000;
+    if g.vertex_format == DXGI_FORMAT_R32G32_FLOAT.0 as u32 && g.vertex_stride == 8 {
+        g.vertex_format = f16;
+    }
+    g
+}
 
 /// `VICTORY_BVH_NATIVE_LEAVE_FORMAT`: bottom structures with a geometry of
 /// this vertex format (DXGI number) are left out (local A/B tests).
@@ -777,7 +1007,7 @@ fn bytes_of(format: u32) -> u64 {
     match DXGI_FORMAT(format as i32) {
         DXGI_FORMAT_R32G32B32_FLOAT => 12,
         DXGI_FORMAT_R32G32_FLOAT => 8,
-        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_SNORM => 8,
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_SNORM | DXGI_FORMAT_R16G16B16A16_UNORM => 8,
         DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16G16_SNORM => 4,
         _ => 12,
     }
@@ -938,6 +1168,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
     for build in builds {
         match build {
             Build::Bottom { dest, flags, geometries } => {
+                let geometries: &Vec<Geometry> = &geometries.iter().map(as_read).collect();
                 let mut descs = Vec::with_capacity(geometries.len());
                 let mut triangles = 0u64;
                 let mut whole = true;
@@ -1005,6 +1236,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                 };
                 if build_one(state, &device, host, &list, *dest, &inputs) {
                     note_geometry(state, &device, *dest, geometries);
+                    sample_vertices(state, &device, &list, *dest, geometries);
                     STATS[0].fetch_add(1, Relaxed);
                     STATS[3].fetch_add(triangles, Relaxed);
                     recorded = true;
