@@ -260,7 +260,7 @@ fn native_build(d: &BuildDesc) -> Option<victory_gpu::native_rt::Build> {
     if d.inputs.kind == 0 {
         let n = d.inputs.count.min(1 << 16) as usize;
         let instances = if n == 0 { Vec::new() } else { read(d.inputs.descs, n * 64)? };
-        return Some(Build::Top { dest: d.dest, flags: d.inputs.flags, instances });
+        return Some(Build::Top { dest: d.dest, flags: d.inputs.flags, instances, source: d.inputs.descs });
     }
     if d.inputs.descs == 0 || d.inputs.count > 1 << 16 {
         return None;
@@ -458,7 +458,11 @@ extern "C" fn rehydrate_batched(this: *mut c_void, list: *mut c_void, count: u32
 }
 
 extern "C" fn morton64(this: *mut c_void, on: bool) {
-    tracing::info!(on, "structure builder: 64-bit Morton codes (VICTORY_BVH_CENSUS)");
+    // (told when it changes: the title sets it before every build)
+    static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+        tracing::info!(on, "structure builder: 64-bit Morton codes (VICTORY_BVH_CENSUS)");
+    }
     // SAFETY: as above.
     let f: extern "C" fn(*mut c_void, bool) = unsafe { std::mem::transmute(original(6)) };
     f(this, on)

@@ -6367,6 +6367,24 @@ impl<'a> Lower<'a> {
                         }
                         Cand::Const(x) => self.s.m.i32(x),
                         Cand::Vertex(_) | Cand::ObjectToWorld(_) => return Err("a candidate's vertex or transform"),
+                        Cand::Facing | Cand::Bary(_) | Cand::TNum => {
+                            let front = self.s.ray_query_candidate_front_face(c, q);
+                            let (one, minus) = (self.s.m.f32(1.0f32.to_bits()), self.s.m.f32((-1.0f32).to_bits()));
+                            let side = self.s.m.select(c, front, one, minus);
+                            let x = match what {
+                                Cand::Bary(k) => {
+                                    let b = self.s.ray_query_candidate_barycentric(c, q, k);
+                                    self.s.m.bin(c, Bin::Mul, b, side)
+                                }
+                                Cand::TNum => {
+                                    let t = self.s.ray_query_candidate_t(c, q);
+                                    self.s.m.bin(c, Bin::Mul, t, side)
+                                }
+                                _ => side,
+                            };
+                            let i32t = self.s.t.i32;
+                            self.s.m.cast(c, Cast::Bitcast, x, i32t)
+                        }
                     };
                     news.push((x, olds[k]));
                     k += 1;
@@ -6505,14 +6523,28 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 let several: Option<Vec<V>> = match *what {
                     Cand::Vertex(k) => Some(self.native_vertex(inst, q, *scene, k)?.to_vec()),
-                    Cand::ObjectToWorld(row) => Some(
-                        (0..4u8)
-                            .map(|col| {
-                                let x = self.s.ray_query_matrix(c, q, 188, u32::from(row), col);
-                                self.as_int(x)
-                            })
-                            .collect(),
-                    ),
+                    Cand::ObjectToWorld(row) => {
+                        // (the scenes word's bit 29: the host's switch to answer
+                        // with world-to-object instead, `VICTORY_RT_NATIVE_W2O=1`)
+                        let word = self.host_word(RootType::Other(super::shader::USER_NATIVE_SCENES), 0, 0);
+                        let c = self.cur;
+                        let k29 = self.s.m.i32(29);
+                        let bit = self.s.m.bin(c, Bin::LShr, word, k29);
+                        let one = self.s.m.i32(1);
+                        let bit = self.s.m.bin(c, Bin::And, bit, one);
+                        let zero = self.s.m.i32(0);
+                        let inverse = self.s.m.cmp(c, pred::NE, bit, zero);
+                        Some(
+                            (0..4u8)
+                                .map(|col| {
+                                    let a = self.s.ray_query_matrix(c, q, 188, u32::from(row), col);
+                                    let b = self.s.ray_query_matrix(c, q, 189, u32::from(row), col);
+                                    let x = self.s.m.select(c, inverse, b, a);
+                                    self.as_int(x)
+                                })
+                                .collect(),
+                        )
+                    }
                     _ => None,
                 };
                 if let Some(xs) = several {
@@ -6543,6 +6575,7 @@ impl<'a> Lower<'a> {
                     Cand::Const(x) => self.s.m.i32(x),
                     Cand::RayT => return Err("a committed distance read"),
                     Cand::Vertex(_) | Cand::ObjectToWorld(_) => unreachable!(),
+                    Cand::Facing | Cand::Bary(_) | Cand::TNum => return Err("a committed read of the node test's results"),
                 };
                 let x = self.end_guarded(at, &[(x, read)])[0];
                 self.vals.insert(w, Val::I32(x));
@@ -6608,6 +6641,16 @@ impl<'a> Lower<'a> {
         let (low, k24) = (k_(self, 0xFF_FFFF), k_(self, 24));
         let base = self.s.m.bin(c, Bin::And, word, low);
         let version = self.s.m.bin(c, Bin::LShr, word, k24);
+        let k15 = k_(self, 15);
+        let version = self.s.m.bin(c, Bin::And, version, k15);
+        // (the scenes word's bit 28: the host's switch to take the vertices
+        // in the other order, `VICTORY_RT_NATIVE_SWAP=1`)
+        let k28 = k_(self, 28);
+        let flags = self.s.m.bin(c, Bin::LShr, word, k28);
+        let one_ = k_(self, 1);
+        let swap = self.s.m.bin(c, Bin::And, flags, one_);
+        let nought = k_(self, 0);
+        let swap = self.s.m.cmp(c, pred::NE, swap, nought);
         let (index, geometry, primitive) =
             (self.s.ray_query_candidate(c, q, 207), self.s.ray_query_candidate(c, q, 209), self.s.ray_query_candidate(c, q, 210));
         let (pool, tables) = self.s.native_geometry(c, base);
@@ -6658,7 +6701,8 @@ impl<'a> Lower<'a> {
         let (ib_lo, ib_hi, vb_lo, vb_hi) = (first[0], first[1], first[2], first[3]);
         let (stride, formats, tf_lo, tf_hi) = (second[0], second[1], second[2], second[3]);
         // The index: R16_UINT (57), R32_UINT, or none (the vertex's place).
-        let (k3, kk) = (k_(self, 3), k_(self, u32::from(k)));
+        let (k3, kk, other) = (k_(self, 3), k_(self, u32::from(k)), k_(self, u32::from([0u8, 2, 1][usize::from(k)])));
+        let kk = self.s.m.select(c, swap, other, kk);
         let j = self.s.m.bin(c, Bin::Mul, primitive, k3);
         let j = self.s.m.bin(c, Bin::Add, j, kk);
         let ffff = k_(self, 0xFFFF);

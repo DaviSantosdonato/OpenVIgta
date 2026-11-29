@@ -101,6 +101,16 @@ pub enum Cand {
     Vertex(u8),
     /// The instance's object-to-world row (four dwords: its +0, +16, +32).
     ObjectToWorld(u8),
+    /// The side the candidate was hit from, as the node test's denominator
+    /// (or its reciprocal) has it: 1.0 front, -1.0 back (float bits).
+    Facing,
+    /// A barycentric numerator of the node test (k: 0 for the second
+    /// vertex's weight, 1 for the third's): the barycentric times
+    /// [`Cand::Facing`].
+    Bary(u8),
+    /// The node test's distance numerator: the distance times
+    /// [`Cand::Facing`].
+    TNum,
 }
 
 /// What the code after a walk reads of its committed hit, besides hit words
@@ -300,7 +310,7 @@ pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader && !skipped(k)).map(|k| format!("{:#x}", k.header)).collect();
     let mode = native_trace_mode();
     (mode != 0 && !headers.is_empty())
-        .then(|| format!("native trace {mode} flags {:?} regions {} v10 snorm vertices", flag_override(), headers.join(",")).into_bytes())
+        .then(|| format!("native trace {mode} flags {:?} regions {} v13 culling", flag_override(), headers.join(",")).into_bytes())
 }
 
 thread_local! {
@@ -426,7 +436,8 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     let entries: Vec<usize> = p.blocks[r.header].preds.iter().copied().filter(|q| !body.contains(q)).collect();
     let u = uses(p, &all, r, join, r.ray[at].0)?;
     let how = format!(
-        "mask {mask:?}, lanes {:?}, hit words {:?}, distance {:?}, {} committed reads after{}",
+        "mask {mask:?}, cull back {}, lanes {:?}, hit words {:?}, distance {:?}, {} committed reads after{}",
+        culls_back(p, r),
         u.lanes,
         u.hits,
         u.distance,
@@ -448,6 +459,10 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
         Some(_) => CLOSEST_TESTED,
         None => SHADOW,
     };
+    // (the console's walks cull back faces where the instance does not
+    // say otherwise: `RAY_FLAG_CULL_BACK_FACING_TRIANGLES`, which DXR
+    // applies per instance the same way)
+    let flags = if culls_back(p, r) { flags | CULL_BACK } else { flags };
     let query = Query { id, flags: flag_override().unwrap_or(flags) };
     // Without the console's walk: its read of the structure's root before
     // the region (`s_load_dword` of the descriptor's base << 8 | 48), which
@@ -578,6 +593,46 @@ fn pointer_base(p: &Program, r: &Region) -> Option<((Reg, Option<Known>), (Reg, 
         return Some((known(b), known(b + 1)));
     }
     None
+}
+
+/// `RAY_FLAG_CULL_BACK_FACING_TRIANGLES`.
+const CULL_BACK: u32 = 0x10;
+
+/// Whether region `r`'s walk culls back faces: its culling mode is the
+/// instance's flags byte XOR 1 (`TRIANGLE_CULL_DISABLE` inverted; with
+/// `FRONT_COUNTERCLOCKWISE` above it, read signed), as `v_xor_b32 _, flags,
+/// c src0_sel:BYTE_3` with `c` moved from 1, or `s_xor_b32 _, flags, 1`
+/// followed by `s_bfe_i32 _, _, 0x20000` (its two bits, signed).
+fn culls_back(p: &Program, r: &Region) -> bool {
+    let defs = defs(p);
+    let def_inst = |v: Value| -> Option<&ir::Inst> {
+        match defs.get(&v)? {
+            Def::Inst(b, i) => Some(&p.blocks[*b].insts[*i]),
+            _ => None,
+        }
+    };
+    let mut scalar_xor = false;
+    for &b in &r.blocks {
+        for i in &p.blocks[b].insts {
+            match (i.name(), &i.fields) {
+                ("v_xor_b32", Fields::Valu(v)) if v.sdwa.is_some() => {
+                    for o in &v.src {
+                        if let Operand::Vector { reg, .. } = *o
+                            && let Some(m) = i.read(Reg::V(reg)).and_then(def_inst)
+                            && m.name() == "v_mov_b32"
+                            && matches!(&m.fields, Fields::Valu(w) if w.src.first().and_then(constant) == Some(1))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                ("s_xor_b32", Fields::Sop { src, .. }) if src.get(1).and_then(constant) == Some(1) => scalar_xor = true,
+                ("s_bfe_i32", Fields::Sop { src, .. }) if scalar_xor && src.get(1).and_then(constant) == Some(0x20000) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// The instance mask region `r`'s walk takes instances by: its test of an
@@ -1354,6 +1409,74 @@ fn with_candidates(
             {
                 tmin = m;
             }
+        }
+    }
+    // The node test's results the test reads (distance numerator,
+    // denominator, the two barycentric numerators) and the denominator's
+    // reciprocal: per candidate, as the query has them (with the side the
+    // candidate was hit from as their sign; the walk's flags, answered 0
+    // above, then add nothing to it).
+    let mut results: HashMap<Value, u8> = HashMap::new();
+    for i in insts_in(&walk) {
+        if i.name().starts_with("image_bvh")
+            && let Fields::Image { data: Operand::Vector { reg: d, .. }, .. } = &i.fields
+        {
+            for k in 0..4u8 {
+                if let Some(v) = i.write(Reg::V(d + k)) {
+                    results.insert(v, k);
+                }
+            }
+        }
+    }
+    let mut reciprocals: HashSet<Value> = HashSet::new();
+    for i in insts_in(&walk) {
+        if i.name() == "v_rcp_f32"
+            && let Fields::Valu(v) = &i.fields
+            && let [Operand::Vector { reg, .. }] = v.src[..]
+            && i.read(Reg::V(reg)).is_some_and(|x| results.get(&x) == Some(&1))
+            && let Some(Operand::Vector { reg: dst, .. }) = v.dst
+            && let Some(w) = i.write(Reg::V(dst))
+        {
+            reciprocals.insert(w);
+        }
+    }
+    for &reg in &inputs {
+        if !matches!(reg, Reg::V(_)) || values.iter().any(|v| v.0 == reg) {
+            continue;
+        }
+        let (mut found, mut other): (Option<Cand>, bool) = (None, false);
+        let mut seen: HashSet<Value> = HashSet::new();
+        let mut stack: Vec<(Value, u32)> = Vec::new();
+        for i in insts_in(sub) {
+            if let Some(v) = i.read(reg)
+                && from_walk(&v)
+            {
+                stack.push((v, 0));
+            }
+        }
+        while let Some((x, d)) = stack.pop() {
+            if d > 4 || !seen.insert(x) {
+                continue;
+            }
+            match defs.get(&x) {
+                Some(Def::Phi(b, k)) if body.contains(b) => stack.extend(p.blocks[*b].phis[*k].args.iter().map(|&a| (a, d + 1))),
+                _ => {
+                    // (values from before the walk say nothing)
+                    let c = match results.get(&x) {
+                        Some(&k) => Some([Cand::TNum, Cand::Facing, Cand::Bary(0), Cand::Bary(1)][usize::from(k)]),
+                        None if reciprocals.contains(&x) => Some(Cand::Facing),
+                        None => None,
+                    };
+                    match c {
+                        Some(c) if found.is_none_or(|f| f == c) => found = Some(c),
+                        Some(_) => other = true,
+                        None => {}
+                    }
+                }
+            }
+        }
+        if let (Some(c), false) = (found, other) {
+            values.push((reg, c));
         }
     }
     values.sort_by_key(|x| x.0);

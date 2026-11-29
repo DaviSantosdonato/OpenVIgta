@@ -59,7 +59,8 @@ pub struct Geometry {
 pub enum Build {
     Bottom { dest: u64, flags: u32, geometries: Vec<Geometry> },
     /// `instances`: 64 bytes each.
-    Top { dest: u64, flags: u32, instances: Vec<u8> },
+    /// `source`: the title's address of the instances.
+    Top { dest: u64, flags: u32, instances: Vec<u8>, source: u64 },
 }
 
 /// A structure of ours.
@@ -212,6 +213,9 @@ struct Readback {
 }
 
 struct Sample {
+    /// The instances as the CPU read them at the build call, for a sample
+    /// of a top level's (else empty: a sample of vertices).
+    cpu: Vec<u8>,
     dest: u64,
     format: u32,
     stride: u64,
@@ -388,8 +392,20 @@ fn heap_base(heap: &crate::descriptor::host::HostHeap) -> Option<u32> {
     if state.tables_stale {
         write_tables(state);
     }
-    // (the instance table this dispatch reads: the top byte)
-    Some(base | state.table_now << 24)
+    // (the instance table this dispatch reads: bits 24-27; the switches of
+    // the reflections' vertex answers: bits 28, 29)
+    Some(base | state.table_now << 24 | answer_switches() << 28)
+}
+
+/// `VICTORY_RT_NATIVE_SWAP=1` (bit 0: the triangle's vertices in the other
+/// order) and `VICTORY_RT_NATIVE_W2O=1` (bit 1: the instance's rows as
+/// world-to-object) for the reflections' answers, in the scenes word.
+fn answer_switches() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let on = |n: &str| std::env::var_os(n).is_some_and(|v| v == "1");
+        u32::from(on("VICTORY_RT_NATIVE_SWAP")) | u32::from(on("VICTORY_RT_NATIVE_W2O")) << 1
+    })
 }
 
 /// A bottom structure's geometries as the shaders read them from the pool:
@@ -461,6 +477,49 @@ fn sample_vertices(state: &mut State, device: &ID3D12Device5, list: &ID3D12Graph
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_RT_GEOMETRY_CHECK").is_some_and(|v| v == "1")) {
         return;
     }
+    make_readback(state, device);
+    let Some(rb) = state.readback.as_mut() else { return };
+    if !rb.seen.insert(dest) {
+        return;
+    }
+    for g in geometries {
+        let size = bytes_of(g.vertex_format);
+        if g.vertex_stride < size || g.vertex_count == 0 {
+            continue;
+        }
+        let Some(shadow) = crate::shadow::find(g.vertex_start, 1) else { continue };
+        let whole = u64::from(g.vertex_count - 1) * g.vertex_stride + size;
+        let len = whole.min(SAMPLE_BYTES).min(shadow.left(g.vertex_start));
+        let vertices = if len < size { 0 } else { (len - size) / g.vertex_stride + 1 };
+        if vertices == 0 || rb.used + len > READBACK_BYTES {
+            continue;
+        }
+        // SAFETY: both buffers live; the ranges inside them.
+        unsafe { list.CopyBufferRegion(&rb.buffer, rb.used, &shadow.buffer, shadow.offset(g.vertex_start), len) };
+        rb.samples.push(Sample { cpu: Vec::new(), dest, format: g.vertex_format, stride: g.vertex_stride, vertices, at: rb.used, when: std::time::Instant::now() });
+        rb.used = (rb.used + len).next_multiple_of(16);
+    }
+}
+
+/// An IEEE half float's value.
+fn half_to_f32(h: u16) -> f32 {
+    let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let bits = match (exp, frac) {
+        (0, 0) => sign << 31,
+        (0, f) => {
+            // (subnormal)
+            let v = f as f32 / 1024.0 * 2f32.powi(-14);
+            return if sign == 1 { -v } else { v };
+        }
+        (31, 0) => sign << 31 | 0x7f80_0000,
+        (31, f) => sign << 31 | 0x7f80_0000 | f << 13,
+        (e, f) => sign << 31 | (e + 112) << 23 | f << 13,
+    };
+    f32::from_bits(bits)
+}
+
+/// The readback buffer of the checks, made once.
+fn make_readback(state: &mut State, device: &ID3D12Device5) {
     if state.readback.is_none() {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
@@ -484,44 +543,41 @@ fn sample_vertices(state: &mut State, device: &ID3D12Device5, list: &ID3D12Graph
         }
         state.readback = Some(Readback { buffer, data: data as usize, used: 0, seen: HashSet::new(), samples: Vec::new(), buckets: [0; 6], told: 0 });
     }
-    let Some(rb) = state.readback.as_mut() else { return };
-    if !rb.seen.insert(dest) {
-        return;
-    }
-    for g in geometries {
-        let size = bytes_of(g.vertex_format);
-        if g.vertex_stride < size || g.vertex_count == 0 {
-            continue;
-        }
-        let Some(shadow) = crate::shadow::find(g.vertex_start, 1) else { continue };
-        let whole = u64::from(g.vertex_count - 1) * g.vertex_stride + size;
-        let len = whole.min(SAMPLE_BYTES).min(shadow.left(g.vertex_start));
-        let vertices = if len < size { 0 } else { (len - size) / g.vertex_stride + 1 };
-        if vertices == 0 || rb.used + len > READBACK_BYTES {
-            continue;
-        }
-        // SAFETY: both buffers live; the ranges inside them.
-        unsafe { list.CopyBufferRegion(&rb.buffer, rb.used, &shadow.buffer, shadow.offset(g.vertex_start), len) };
-        rb.samples.push(Sample { dest, format: g.vertex_format, stride: g.vertex_stride, vertices, at: rb.used, when: std::time::Instant::now() });
-        rb.used = (rb.used + len).next_multiple_of(16);
-    }
 }
 
-/// An IEEE half float's value.
-fn half_to_f32(h: u16) -> f32 {
-    let (sign, exp, frac) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
-    let bits = match (exp, frac) {
-        (0, 0) => sign << 31,
-        (0, f) => {
-            // (subnormal)
-            let v = f as f32 / 1024.0 * 2f32.powi(-14);
-            return if sign == 1 { -v } else { v };
+/// With `VICTORY_RT_INSTANCE_CHECK=1`, for a top level of at most four
+/// instances (a few times per title address): its instances as the host copy
+/// holds them where the build reads them, beside those the CPU read at the
+/// call ([`read_samples`] compares the two).
+fn sample_instances(state: &mut State, device: &ID3D12Device5, list: &ID3D12GraphicsCommandList4, dest: u64, source: u64, cpu: &[u8]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_RT_INSTANCE_CHECK").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static TIMES: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
+    if cpu.is_empty() || cpu.len() > 4 * 64 || source == 0 {
+        return;
+    }
+    {
+        let mut t = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = t.get_or_insert_with(HashMap::new).entry(dest).or_default();
+        *n += 1;
+        // (the first few, then every 300th)
+        if *n > 3 && *n % 300 != 0 {
+            return;
         }
-        (31, 0) => sign << 31 | 0x7f80_0000,
-        (31, f) => sign << 31 | 0x7f80_0000 | f << 13,
-        (e, f) => sign << 31 | (e + 112) << 23 | f << 13,
-    };
-    f32::from_bits(bits)
+    }
+    make_readback(state, device);
+    let Some(rb) = state.readback.as_mut() else { return };
+    let len = cpu.len() as u64;
+    let Some(shadow) = crate::shadow::find(source, len) else { return };
+    if shadow.left(source) < len || rb.used + len > READBACK_BYTES {
+        return;
+    }
+    // SAFETY: both buffers live; the ranges inside them.
+    unsafe { list.CopyBufferRegion(&rb.buffer, rb.used, &shadow.buffer, shadow.offset(source), len) };
+    rb.samples.push(Sample { cpu: cpu.to_vec(), dest, format: 0, stride: 64, vertices: len / 64, at: rb.used, when: std::time::Instant::now() });
+    rb.used = (rb.used + len).next_multiple_of(16);
 }
 
 /// The samples of [`sample_vertices`] old enough that the card has run
@@ -534,6 +590,23 @@ fn read_samples(state: &mut State) {
         old
     };
     for s in &ready {
+        if !s.cpu.is_empty() {
+            // SAFETY: inside the mapped readback buffer (the sample's bytes).
+            let gpu = unsafe { std::slice::from_raw_parts((rb.data + s.at as usize) as *const u8, s.cpu.len()) };
+            let floats = |b: &[u8]| -> Vec<f32> { (0..12).map(|k| f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap_or_default())).collect() };
+            let words = |b: &[u8]| -> String { b[48..64].chunks(4).map(|c| format!("{:08x}", u32::from_le_bytes(c.try_into().unwrap_or_default()))).collect::<Vec<_>>().join(" ") };
+            tracing::info!(
+                "instances check: top level {:#x}, {} instance(s), the first: {}; as the CPU read it: {:?} {}; as the card has it: {:?} {}",
+                s.dest,
+                s.vertices,
+                if gpu == &s.cpu[..] { "the same" } else { "DIFFERENT" },
+                floats(&s.cpu),
+                words(&s.cpu),
+                floats(gpu),
+                words(gpu)
+            );
+            continue;
+        }
         let three = s.format == DXGI_FORMAT_R32G32B32_FLOAT.0 as u32;
         let (mut lo, mut hi, mut finite) = ([f32::MAX; 3], [f32::MIN; 3], true);
         for v in 0..s.vertices {
@@ -1242,7 +1315,8 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                     recorded = true;
                 }
             }
-            Build::Top { dest, flags, instances } => {
+            Build::Top { dest, flags, instances, source } => {
+                sample_instances(state, &device, &list, *dest, *source, instances);
                 // The bottom structures built in this list (or before) first.
                 uav_barrier(&list);
                 state.scratch_used = 0;

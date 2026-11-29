@@ -651,6 +651,19 @@ impl Shader {
         (pool, tables)
     }
 
+    /// `CandidateTriangleBarycentrics()[component]`.
+    pub fn ray_query_candidate_barycentric(&mut self, block: usize, query: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[query, c])
+    }
+
+    /// `CandidateTriangleFrontFace()`.
+    pub fn ray_query_candidate_front_face(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[query])
+    }
+
     /// `CommittedTriangleFrontFace()`.
     pub fn ray_query_committed_front_face(&mut self, block: usize, query: V) -> V {
         let i1 = self.t.i1;
