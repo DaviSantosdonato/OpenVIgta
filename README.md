@@ -6,6 +6,8 @@ runs an Xbox Series title natively on Windows from files the user supplies.
 This fork is tuned for **8 GB NVIDIA cards** (tested on an RTX 5060 Ti 8 GB,
 Ryzen 5 9600X, 32 GB RAM, Windows 11).
 
+Discord Server: [LNX-Victory](https://discord.gg/fgyJvAacxV)
+
 **This repository contains no game files, code or assets.** You need your own
 copy. Not affiliated with or endorsed by the title's publisher.
 
