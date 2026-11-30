@@ -425,9 +425,15 @@ try {
         $code = $LASTEXITCODE
         $minutes = ((Get-Date) - $began).TotalMinutes
         $how = if ($preloadWindow -and $preloadWindow.Skipped) { 'skipped (what it did is kept)' } elseif ($code -eq 0) { 'done' } else { "ended with code $code" }
-        $said = 'Preload {0} after {1:N1} min. Starting the game.' -f $how, $minutes
+        $skipped = $preloadWindow -and $preloadWindow.Skipped
+        # The game starts only after a whole preload or a skip asked for in its window: a preload that was
+        # stopped or failed (its process killed, a crash) starts nothing, so no game runs beside a preload
+        # started again.
+        $go = $skipped -or $code -eq 0
+        $said = 'Preload {0} after {1:N1} min. {2}' -f $how, $minutes, $(if ($go) { 'Starting the game.' } else { 'The game is not started; start again to go on where it stopped.' })
         $writer.WriteLine("# $said"); Write-Host $said
         Complete-PreloadWindow $preloadWindow ('Preload {0} after {1:N1} min.' -f $how, $minutes) ($code -eq 0)
+        if (-not $go) { $global:LASTEXITCODE = if ($code) { $code } else { 1 }; return }
     }
     # DLSS Enabler (winmm.dll beside victory.exe) stays off in a process with a console window or console output,
     # so the layer runs without a window and its output comes through a pipe.

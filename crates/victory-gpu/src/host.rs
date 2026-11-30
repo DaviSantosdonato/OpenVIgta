@@ -273,9 +273,20 @@ fn wait_resident_buffers() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0" && v != "textures"))
 }
 
+/// `VICTORY_RESIDENT_AT_CREATE=1`: new memory is made resident by its making
+/// (no `CREATE_NOT_RESIDENT`, no `MakeResident`), while [`mapped`] still
+/// waits until the card can address it. `MakeResident` took 160 s over
+/// 205,000 calls in one run on an 8 GB card with its budget full (up to
+/// 76 ms each, on the submitting path); skipping [`mapped`] too
+/// (`VICTORY_WAIT_RESIDENT=0`) left the screen black. (LNX, 2026-11-30.)
+fn resident_at_create() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_AT_CREATE").is_some_and(|v| v == "1"))
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if wait_resident() && !resident_at_create() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
 /// [`not_resident`], [`resident`] and [`mapped`] for a plain buffer
@@ -626,7 +637,7 @@ pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
 /// It is given its residency priority first ([`prioritise`]).
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     prioritise(device, object);
-    if !wait_resident() {
+    if !wait_resident() || resident_at_create() {
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -716,6 +727,9 @@ static LATER_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atom
 pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map: bool) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
+    }
+    if resident_at_create() {
+        return if map { mapped(device) } else { Ok(()) };
     }
     if resident_later()
         && let Some((asker, fence)) = LATER
