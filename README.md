@@ -1,5 +1,8 @@
 # LNX-victory: one port, everything merged
 
+> ⚠️ **Unstable branch.** New features land here first: expect glitches and crashes.
+> For the older, more stable version use [`main`](https://github.com/Linox-IDK/LNX-victory/tree/main).
+
 LNX-victory runs an Xbox Series title natively on Windows from files you supply.
 It is a compatibility layer (console AMD wave64 shaders translated to DXIL, the console's
 runtime rebuilt on Direct3D 12). This branch, `one`, merges the active forks into a single
