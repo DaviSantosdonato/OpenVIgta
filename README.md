@@ -12,7 +12,7 @@ Discord Server: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 copy. Not affiliated with or endorsed by the title's publisher.
 
 > 🧪 **Newest work: the [`one`](https://github.com/Linox-IDK/LNX-victory/tree/one) branch.** It merges the
-> active port (VIctory-NVIDIA and fxceless; foxhound next), has ray tracing on, a shader preload window and
+> active ports (VIctory-NVIDIA and fxceless; foxhound next), has ray tracing on, a shader preload window and
 > the LNX-VI launcher. It is **unstable**: expect glitches. This `main` branch is the older, more stable one.
 
 ## Where it stands (2026-11-25, evening)
