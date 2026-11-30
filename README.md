@@ -112,7 +112,32 @@ cd launcher
 cargo build --release
 ```
 
-Add your own `assets\icon.ico` if you want a window icon. No art is shipped.
+### Art: bring your own
+
+**No art is shipped.** Game art and logos belong to their owners, and publishing them would get
+this repository taken down. You set the art up yourself:
+
+1. **From your game files (automatic).** Set the game folder in SETTINGS > BROWSE. At every
+   start the launcher reads these images from it, and they never leave your PC:
+   - `xbs_logo_150.png`: the game icon in the library
+   - `xbs_splash.png`: the big background picture (it already holds the title, so no
+     separate title is drawn)
+   - the game's name, from `MicrosoftGame.Config`
+2. **Your own images (optional).** Put PNG files in `launcher\assets\` (next to the exe, or
+   in the launcher folder). You can make them from your game files, crop and edit them with
+   any image editor, or use anything you like:
+
+   | File | Where it shows |
+   | --- | --- |
+   | `icon.png` | the launcher's mark, top left, and the taskbar icon |
+   | `icon.ico` | the icon built into `launcher.exe` (needed at build time) |
+   | `gameicon.png` | the library icon, used when `xbs_logo_150.png` is not found |
+   | `background.png` | the background, used when `xbs_splash.png` is not found |
+   | `title.png` | a title logo drawn over the background (only without the splash) |
+   | `pfp.png` | your profile picture, top right |
+
+   Any file left out simply isn't drawn. `assets\` is in `.gitignore`, so your art stays
+   out of commits.
 
 ## Building the port
 
