@@ -11,10 +11,9 @@ Discord Server: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 **This repository contains no game files, code or assets.** You need your own
 copy. Not affiliated with or endorsed by the title's publisher.
 
-> **Notice: no updates until at least Monday 30 November, 7 pm (France time, CET).**
-> The maintainer cannot work on this personally until then, so there will be no new commits,
-> issue replies or fixes before that time. Work continues afterwards: more fixes and improvements
-> are planned and will land here once the maintainer is back.
+> 🧪 **Newest work: the [`one`](https://github.com/Linox-IDK/LNX-victory/tree/one) branch.** It merges every
+> active port (VIctory-NVIDIA, fxceless, foxhound), has ray tracing on, a shader preload window and
+> the LNX-VI launcher. It is **unstable**: expect glitches. This `main` branch is the older, more stable one.
 
 ## Where it stands (2026-11-25, evening)
 
