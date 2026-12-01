@@ -25,26 +25,31 @@ the fastest-moving trunk, with the following on top:
 | --- | --- |
 | **VIctory-NVIDIA** (base) | hardware ray tracing (`VICTORY_HW_RT=1`, off by default), shader and pipeline preload with a progress window, pipeline book (`victory warm --used`), DLSS / DLSS frame generation through Streamline, FSR 3 frame generation, F1 menu |
 | **[fxceless](https://github.com/fxceless/victory-gta6)** | the console's own ray tracing **on by default** (`VICTORY_BVH_BUILDER=1`): RT lighting, shadows, lit skin; water light (`VICTORY_WATER_LIGHT=1`) |
+| **[Yorivel's native DXR](https://github.com/Yorivel/VIctory-NVIDIA/tree/native-rt-wip)** | **ray tracing on the card's RT cores** (`VICTORY_BVH_NATIVE=1`, `VICTORY_RT_NATIVE_TRACE=3`, `VICTORY_BVH_CONSOLE=0`): the title's structures built as DXR, its traversal loops as ray queries. About twice the frame rate of the console walk, and no zero reads from title memory |
+| **[foxhound](https://github.com/readmet3xt-lab/foxhound)** (picks) | exact NVIDIA forms of max/min/med3 and the legacy product (`VICTORY_HOST_FLOAT`, faster lighting); the last particle emitter widened |
 | **LNX (this fork)** | `VICTORY_RESIDENT_AT_CREATE=1`: new memory is resident when made (no `MakeResident` stalls, which took 160 s in one 8 GB run); the preload must finish before the game starts; 8 GB texture settings (below); the LNX-VI launcher |
-| **[foxhound](https://github.com/readmet3xt-lab/foxhound)** | planned next: batched card compares, exact NVIDIA max/min/med3, particle emitters |
 
 **Graphics cards:** NVIDIA comes first. AMD and FSR support stays in, so RTX 20/30 owners
 without DLSS frame generation can use FSR frame generation (`-FgType fsr4` / F1). Radeon
 cards are **not** optimised or tested.
 
-## Where it stands (2026-11-30)
+## Where it stands (2026-12-01)
 
 | | |
 | --- | --- |
 | Story | prologue and city intro done, free roam reached |
-| Rendering | ray tracing on: lights, shadows, skin. Some shadow/geometry glitches (see below) |
-| FPS (RTX 5060 Ti 8 GB, Series S, RT on) | DLSS Performance: 8-14 fps (16-28 with frame gen 2x). **DLSS Ultra Performance: ~17 fps (33 with frame gen)** |
-| Stability | long sessions work; video memory runs full on 8 GB |
+| Rendering | ray tracing on, **native (RT cores)**: lights, shadows, skin |
+| FPS (RTX 5060 Ti 8 GB, Series S, DLSS Ultra Performance preset L) | **native RT: 22-23 fps (45-47 with frame gen 2x)**. Console RT walk: 8-13 fps |
+| Limit now | the CPU: the submitting thread is busy all frame bringing title memory to the card (refreshes, compares); the GPU is mostly idle |
+| Stability | long sessions work |
 
 Known issues:
-- **Black patches and broken bits on characters** that come and go. The log shows
-  shaders reading memory whose copy is not on the card yet ("pages that had no copy"), so
-  they read zeros. This is being worked on.
+- **Black patches on characters** with the console RT walk: rays read title memory the
+  write watch could not answer for, and got zeros. Native RT does not read it that way;
+  for the console walk `VICTORY_RT_FAULT_UNWATCHED=1` takes those pages.
+- A new cache folder needs the **pipeline book** (`pipelines\known-*.bin`,
+  `early-pipelines.txt`, `slow-pipelines.txt`) from an older cache, or the first run builds
+  thousands of pipelines in game and stays black.
 - **White textures on 8 GB cards** come from VIctory-NVIDIA's automatic "levels on demand"
   mode, which turns off the small-texture fallback. Fix: `VICTORY_LEVELS_ON_DEMAND=0`
   (the recommended settings below include it).
@@ -53,11 +58,17 @@ Known issues:
 ## Recommended settings for 8 GB cards
 
 ```powershell
-$env:VICTORY_BVH_BUILDER = '1'            # console ray tracing on
+$env:VICTORY_BVH_BUILDER = '1'            # the title's ray tracing on
+$env:VICTORY_BVH_NATIVE = '1'             # ... built as DXR on the RT cores
+$env:VICTORY_RT_NATIVE_TRACE = '3'        # ... traced with ray queries
+$env:VICTORY_BVH_CONSOLE = '0'            # ... the console builder off
+$env:VICTORY_FILL_TITLE = '1'; $env:VICTORY_PLACED_READS = '1'; $env:VICTORY_RELAXED_CAST = '0'
+$env:VICTORY_ASK_FIRST = '1'; $env:VICTORY_OFF_LINE = '1'   # +3% (less submit work)
+$env:VICTORY_DLSS_PRESET = 'l'            # NVIDIA's Ultra Performance model
 $env:VICTORY_WATER_LIGHT = '1'
 $env:VICTORY_RESIDENT_AT_CREATE = '1'     # no residency stalls
 $env:VICTORY_LEVELS_ON_DEMAND = '0'       # small textures instead of white ones when memory is full
-$env:VICTORY_TEXTURE_ROOM_PERCENT = '90'
+$env:VICTORY_TEXTURE_ROOM_PERCENT = '85'  # 90 with frame gen went past the budget on 8 GB
 $env:VICTORY_PIPELINE_WORKERS = '4'       # keeps RAM in check while shaders compile in game
 $env:VICTORY_PRELOAD_JOBS = [Environment]::ProcessorCount   # preload on every thread
 .\scripts\play-nvidia.ps1 -Exe <your game folder>\<game exe> -SeriesS -Dlss ultra-performance -Preload
@@ -160,6 +171,8 @@ This is a tree of other people's work with a little on top. The history is kept.
 - **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by trustno1-coder
   and contributors: the base of `one`, including hardware RT, the preload and its window,
   and DLSS.
+- **[Yorivel](https://github.com/Yorivel/VIctory-NVIDIA/tree/native-rt-wip)**: native DXR
+  ray tracing (structures, ray-query traversal, SNORM16 vertices, back-face culling).
 - **[fxceless/victory-gta6](https://github.com/fxceless/victory-gta6)** by fxceless:
   console ray tracing on by default, water light, builder fixes.
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab, and the
