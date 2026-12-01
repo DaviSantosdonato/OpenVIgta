@@ -54,6 +54,8 @@ Known issues:
   mode, which turns off the small-texture fallback. Fix: `VICTORY_LEVELS_ON_DEMAND=0`
   (the recommended settings below include it).
 - Pause menu and map render the full world with RT behind them. Making them faster is planned.
+- **Speckled car paint at night** (red/teal grain, a checkered strip on the sill) and some
+  billboards drawn black or grey: seen in a DLSS Performance drive, not yet looked at.
 
 Tried on the 8 GB 5060 Ti (PCIe 4.0 x8) with native RT, no gain, so you need not try them again:
 `VICTORY_CARD_BUFFERS_MB=2048` (all 3,420 title buffers, 947 MB, are on the card already),
@@ -117,6 +119,30 @@ an RTX 5060 Ti: 21 minutes, 72,061 pipelines, the NVIDIA shader cache grew by 1.
 next run at the same spot: **no in-play pipeline waits** (before: a 4-5 s freeze in nearly every
 run), longest frame 131 ms against 4,000-5,400. Use the same switches as when you play (they
 are part of the shaders' keys), and run it again after a new build or graphics driver.
+
+### Driving test after `-WarmAll` (2026-12-01)
+
+DLSS Performance (preset K), frame gen 2x, native RT, borderless fullscreen
+(`VICTORY_FULLSCREEN=1`), and short pipeline waits so a missing pipeline costs a frame instead of a freeze:
+
+```powershell
+$env:VICTORY_PIPELINE_WAIT_MS = '30'   # default 500 a frame
+$env:VICTORY_SCREEN_WAIT_MS = '60'     # default 10,000 for passes over the screen
+$env:VICTORY_MEMORY_FLOOR_MB = '0'     # compiles not held one at a time when free RAM is low
+```
+
+A 19-minute run with a recorded drive at night (side streets, a main road, a parking garage, on foot):
+
+| | |
+| --- | --- |
+| fps (overlay) | driving 14-21 (28-41 with frame gen), in the garage 14-17, phone open 26 (52) |
+| In-play pipeline waits | **0** in the whole run (before `-WarmAll`: 0.8-5 s freezes when driving into new areas) |
+| Frames over 100 ms | 10 in the 4 minutes around the drive, longest 233 ms (one 583 ms when the clip was being saved) |
+| Whole run | 28 frames over 100 ms in 18 minutes; the longest (2.3 s) was while loading in |
+
+Seen in the clip: grainy speckles on car paint at night (worst on the sides, a checkered
+strip along the sill), and some billboards and overhead signs drawn as plain black or grey
+panels. Both still to look at.
 
 The preload system is VIctory-NVIDIA's (GPL-3.0), credited below.
 
