@@ -142,6 +142,35 @@ fn fault_recycle() -> bool {
     *ON.get_or_init(|| recycle_faults(std::env::var("VICTORY_RT_FAULT_KEEP").ok().as_deref()))
 }
 
+/// `VICTORY_RT_FAULT_UNWATCHED=1`: faulted pages of committed title memory
+/// the write watch cannot answer for are taken too (read again whenever
+/// looked at) instead of turned down.
+fn unwatched_ok() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_FAULT_UNWATCHED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Why pages asked for by address were turned down (or taken unwatched):
+/// the first 40, then every 1000th of each kind.
+fn note_turned_down(page: u64, committed: bool, watched: bool, ours: bool) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let kind = match (committed, watched) {
+        (_, true) => return,
+        (false, _) => 0,
+        (true, false) => if ours { 2 } else { 1 },
+    };
+    let n = N[kind].fetch_add(1, Relaxed);
+    if n < 40 || n.is_multiple_of(1000) {
+        tracing::info!(
+            address = format_args!("{:#x}", page * PAGE),
+            times = n + 1,
+            "title memory by address: page {}",
+            ["turned down: not committed (nothing of the title's there)", "turned down: committed, but the write watch cannot answer for it (VICTORY_RT_FAULT_UNWATCHED=1 takes it)", "taken without a write watch (VICTORY_RT_FAULT_UNWATCHED=1)"][kind]
+        );
+    }
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -461,12 +490,19 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+        let watched = committed && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        // Committed but without a write watch (`VICTORY_RT_FAULT_UNWATCHED=1`):
+        // taken anyway. [`Memory::bring`] finds no answer for it and reads it
+        // again whenever it is looked at, so rays read the title's bytes (a
+        // little late) instead of zeros: black patches and broken geometry
+        // on characters in ray-traced passes.
+        let ours = watched || (committed && unwatched_ok());
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
         }
+        note_turned_down(page, committed, watched, ours);
         ours
     }
 

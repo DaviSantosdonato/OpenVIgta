@@ -777,7 +777,13 @@ fn advice(s: &Sample) -> Vec<String> {
             "A LOWER DLSS MODE, OR CLOSE APPS THAT USE THE GPU",
         );
     }
-    if s.making == 0 && s.dropped >= 1.0 {
+    let left_out = std::env::var("VICTORY_LEAVE_OUT").is_ok_and(|v| !v.trim().is_empty());
+    if s.making == 0 && s.dropped >= 1.0 && left_out && s.dropped <= 2.0 {
+        add(
+            format!("NOTE: {:.0} DRAWS LEFT OUT ON PURPOSE (HEAT HAZE, FACE RELOCATION)", s.dropped),
+            "F1 > FACE RELOCATION AND HEAT HAZE RUNS THEM (SLOWER)",
+        );
+    } else if s.making == 0 && s.dropped >= 1.0 {
         add(
             format!("NOTE: {:.0} DRAWS SKIPPED, THEIR SHADERS CANNOT BE CONVERTED YET", s.dropped),
             "NOTHING ON YOUR SIDE. A LATER BUILD FIXES THESE",
