@@ -2256,10 +2256,19 @@ mod tests {
                     // 8 of 8 MiB a thread: 64 MiB each, so new blocks are made.
                     let pieces: Vec<_> = (0..8).filter_map(|_| staging(host, BYTES as u64)).collect();
                     assert_eq!(pieces.len(), 8);
-                    for (_, _, _, data) in &pieces {
+                    for (piece, _, at, data) in &pieces {
                         // SAFETY: the piece's mapping, ours alone.
                         unsafe {
-                            assert!(looked(*data).all(|b| b == 0), "a piece is not zeros");
+                            // Who wrote it, if not zeros: 1-8 another thread here
+                            // (one piece given twice), 0xAB the test below.
+                            let dirty = (0..BYTES).step_by(4096).chain([BYTES - 1]).find(|&i| *data.add(i) != 0);
+                            assert!(
+                                dirty.is_none(),
+                                "thread {t}: a piece is not zeros: {:?} at {at:#x}, byte {:#x} at +{:#x}",
+                                piece.0,
+                                dirty.map_or(0, |i| *data.add(i)),
+                                dirty.unwrap_or(0)
+                            );
                             std::ptr::write_bytes(*data, t + 1, BYTES);
                         }
                     }
