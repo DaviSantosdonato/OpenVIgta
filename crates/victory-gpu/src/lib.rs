@@ -351,6 +351,8 @@ pub use watch::{
 
 #[doc(hidden)]
 pub use watch::set_range_lock;
+#[doc(hidden)]
+pub use watch::title_memory_changes;
 
 #[cfg(test)]
 mod world_tests {

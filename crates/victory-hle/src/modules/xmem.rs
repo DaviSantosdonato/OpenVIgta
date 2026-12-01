@@ -5591,13 +5591,32 @@ mod tests {
                 reads
             })
         };
+        // How many changes of mapping one of ours begins, to tell another
+        // test's (other tests remap in this process, some of all memory,
+        // which rightly keeps every read waiting).
+        // (The fewest of a few: another test's may fall inside one.)
+        let one = (0..5)
+            .map(|_| {
+                let before = victory_gpu::title_memory_changes();
+                assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
+                victory_gpu::title_memory_changes() - before
+            })
+            .min()
+            .unwrap_or(0);
+        let before = victory_gpu::title_memory_changes();
+        refused.store(0, Ordering::Relaxed);
         for _ in 0..2000 {
             assert_eq!(XMemMapPhysicalPages(y as *mut c_void, 3, pages[3..].as_ptr()) as usize, y);
         }
+        let others = (victory_gpu::title_memory_changes() - before).saturating_sub(2000 * one);
         stop.store(true, Ordering::Relaxed);
         assert!(apart.join().expect("the reader apart never faulted") > 0);
         assert!(meeting.join().expect("the reader of the remapped view never faulted") > 0);
-        assert_eq!(refused.load(Ordering::Relaxed), 0, "a read apart from the remapping had to wait");
+        if others == 0 {
+            assert_eq!(refused.load(Ordering::Relaxed), 0, "a read apart from the remapping had to wait");
+        } else {
+            eprintln!("{others} changes of mapping by other tests meanwhile: refused reads not counted");
+        }
         assert_eq!(XMemMapPhysicalPages(a, 6, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
     }
