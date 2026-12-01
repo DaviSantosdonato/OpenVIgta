@@ -40,7 +40,7 @@ cards are **not** optimised or tested.
 | Story | prologue and city intro done, free roam reached |
 | Rendering | ray tracing on, **native (RT cores)**: lights, shadows, skin |
 | FPS (RTX 5060 Ti 8 GB, Series S, DLSS Ultra Performance preset L) | **native RT: 22-23 fps (45-47 with frame gen 2x)**. Console RT walk: 8-13 fps |
-| Limit now | the CPU: the submitting thread is busy all frame bringing title memory to the card (refreshes, compares); the GPU is mostly idle |
+| Limit now | both sides at once: the submitting thread is busy all frame (about 34 ms: refreshes 11, card copies 7, write watch 4) and the card is about 90 % busy (33-35 ms in the title's 235 lists, spread thin: the largest is 2.5 ms) |
 | Stability | long sessions work |
 
 Known issues:
@@ -54,6 +54,12 @@ Known issues:
   mode, which turns off the small-texture fallback. Fix: `VICTORY_LEVELS_ON_DEMAND=0`
   (the recommended settings below include it).
 - Pause menu and map render the full world with RT behind them. Making them faster is planned.
+
+Tried on the 8 GB 5060 Ti (PCIe 4.0 x8) with native RT, no gain, so you need not try them again:
+`VICTORY_CARD_BUFFERS_MB=2048` (all 3,420 title buffers, 947 MB, are on the card already),
+the same with `VICTORY_TEXTURE_ROOM_PERCENT=70`, and `VICTORY_CARD_WINDOWS_MB=768` (windows
+of title memory on the card: 770 MB moved, the card's time stayed at 35 ms). Before that:
+`VICTORY_RANGE_MEMO`, `VICTORY_REFRESH_FRONT`, `VICTORY_WIDE_THREADS=6`.
 
 ## Recommended settings for 8 GB cards
 
