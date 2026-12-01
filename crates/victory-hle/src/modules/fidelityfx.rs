@@ -431,9 +431,37 @@ fn first_dispatch(d: &DispatchUpscale, created: &Created) {
     );
 }
 
+/// Every 600 upscale dispatches: how many had a jitter, and its range. An
+/// upscaler with no jitter cannot rebuild detail between the scene's pixels
+/// (noisy hair and thin edges, worst at Ultra Performance's third).
+fn jitter_seen(d: &DispatchUpscale) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static N: AtomicU32 = AtomicU32::new(0);
+    static MOVED: AtomicU32 = AtomicU32::new(0);
+    static MOST: Mutex<[f32; 2]> = Mutex::new([0.0; 2]);
+    if d.jitter != [0.0, 0.0] {
+        MOVED.fetch_add(1, Relaxed);
+        let mut most = MOST.lock().unwrap_or_else(|e| e.into_inner());
+        most[0] = most[0].max(d.jitter[0].abs());
+        most[1] = most[1].max(d.jitter[1].abs());
+    }
+    if N.fetch_add(1, Relaxed) % 600 == 599 {
+        let most = *MOST.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(
+            jittered = MOVED.swap(0, Relaxed),
+            of = 600,
+            largest = ?most,
+            render = ?d.render_size,
+            mvec_scale = ?d.motion_scale,
+            "FidelityFX: the title's jitter over the last upscale dispatches"
+        );
+    }
+}
+
 /// An upscaling in `victory_gpu::streamline`'s terms. The output size is the
 /// context's largest when the dispatch names none (as FidelityFX reads it).
 fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
+    jitter_seen(d);
     let output = if d.upscale_size == [0, 0] { created.max_output } else { d.upscale_size };
     Upscale {
         context,
