@@ -72,7 +72,7 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     // Validator 1.6 writes one name per element in element order, repeats
     // included, except that system values share theirs (it keys names by
     // the semantic's string, which is one static string per system value);
-    // the rows sorted by register (unallocated last).
+    // the rows sorted by register (unallocated last), then name offset.
     let mut offsets: Vec<u32> = Vec::new();
     let mut next = 8 + 32 * elements.len() as u32;
     let mut names = Vec::new();
@@ -89,12 +89,10 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
             }
         }
     }
-    // The rows stay in the console's element order: the module's signature
-    // metadata lists them that way, and the validator compares the part to it
-    // element by element (a row's columns may be interleaved between
-    // semantics).
-    for (i, e) in elements.iter().enumerate() {
-        let offset = offsets[i];
+    let mut order: Vec<usize> = (0..elements.len()).collect();
+    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), offsets[i]));
+    for i in order {
+        let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
         let rw = if input { used } else { !used & 0xf };
         for v in [
@@ -372,70 +370,22 @@ pub(crate) fn hash(data: &[u8]) -> [u8; 16] {
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
     const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
     const K: [u32; 64] = [
-        0xd76a_a478,
-        0xe8c7_b756,
-        0x2420_70db,
-        0xc1bd_ceee,
-        0xf57c_0faf,
-        0x4787_c62a,
-        0xa830_4613,
-        0xfd46_9501,
-        0x6980_98d8,
-        0x8b44_f7af,
-        0xffff_5bb1,
-        0x895c_d7be,
-        0x6b90_1122,
-        0xfd98_7193,
-        0xa679_438e,
-        0x49b4_0821,
-        0xf61e_2562,
-        0xc040_b340,
-        0x265e_5a51,
-        0xe9b6_c7aa,
-        0xd62f_105d,
-        0x0244_1453,
-        0xd8a1_e681,
-        0xe7d3_fbc8,
-        0x21e1_cde6,
-        0xc337_07d6,
-        0xf4d5_0d87,
-        0x455a_14ed,
-        0xa9e3_e905,
-        0xfcef_a3f8,
-        0x676f_02d9,
-        0x8d2a_4c8a,
-        0xfffa_3942,
-        0x8771_f681,
-        0x6d9d_6122,
-        0xfde5_380c,
-        0xa4be_ea44,
-        0x4bde_cfa9,
-        0xf6bb_4b60,
-        0xbebf_bc70,
-        0x289b_7ec6,
-        0xeaa1_27fa,
-        0xd4ef_3085,
-        0x0488_1d05,
-        0xd9d4_d039,
-        0xe6db_99e5,
-        0x1fa2_7cf8,
-        0xc4ac_5665,
-        0xf429_2244,
-        0x432a_ff97,
-        0xab94_23a7,
-        0xfc93_a039,
-        0x655b_59c3,
-        0x8f0c_cc92,
-        0xffef_f47d,
-        0x8584_5dd1,
-        0x6fa8_7e4f,
-        0xfe2c_e6e0,
-        0xa301_4314,
-        0x4e08_11a1,
-        0xf753_7e82,
-        0xbd3a_f235,
-        0x2ad7_d2bb,
-        0xeb86_d391,
+        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+        0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+        0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+        0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+        0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+        0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+        0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+        0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+        0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+        0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+        0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+        0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+        0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+        0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
     ];
     let x: [u32; 16] = std::array::from_fn(|i| {
         u32::from_le_bytes([
@@ -470,6 +420,188 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
+        let integer = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 2,
+            cols: 2,
+            usage: 3,
+            half: false,
+        };
+        let flat_float = SigElement {
+            name: "COLOR".into(),
+            index: 0,
+            comp: 9,
+            col: 0,
+            ..integer.clone()
+        };
+        let smooth_float = SigElement {
+            index: 2,
+            row: Some(1),
+            interp: 2,
+            comp: 9,
+            ..integer.clone()
+        };
+        let outputs = [integer, flat_float, smooth_float];
+        let mut recovered = super::super::signature(&signature(&outputs, false)).unwrap();
+        // DXC orders the row by semantic-name offset even though TEXCOORD
+        // occupies z/w and COLOR occupies x/y.
+        assert_eq!(recovered[0].name, "TEXCOORD");
+        assert_eq!(recovered[1].name, "COLOR");
+        // PSV records can be in a different order again.
+        let psv = psv(&Psv {
+            stage: 1,
+            flag: false,
+            inputs: &[],
+            outputs: &[outputs[2].clone(), outputs[1].clone(), outputs[0].clone()],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        recovered[1].interp = 2;
+        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
+        assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
+        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
+            .is_err());
+    }
+
+    #[test]
+    fn mesh_outputs_and_pixel_inputs_read_psv_interpolation() {
+        let integer = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 2,
+            cols: 2,
+            usage: 3,
+            half: false,
+        };
+        let flat_float = SigElement {
+            name: "COLOR".into(),
+            index: 0,
+            comp: 9,
+            col: 0,
+            ..integer.clone()
+        };
+        let smooth_float = SigElement {
+            index: 2,
+            row: Some(1),
+            interp: 2,
+            comp: 9,
+            ..integer.clone()
+        };
+        let prim = SigElement {
+            name: "SV_PrimitiveID".into(),
+            index: 0,
+            kind: 10,
+            comp: 5,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let outputs = [integer, flat_float, smooth_float];
+        let mut recovered_out = super::super::signature(&signature(&outputs, false)).unwrap();
+        let mesh_psv = psv(&Psv {
+            stage: 13,
+            flag: false,
+            inputs: &[],
+            outputs: &outputs,
+            prims: &[prim],
+            mesh: Some((
+                super::super::shader::Mesh {
+                    max_vertices: 3,
+                    max_primitives: 1,
+                    topology: 2,
+                },
+                0,
+            )),
+            geometry: None,
+            bindings: &[],
+            threads: [32, 1, 1],
+            wave_size: None,
+        });
+        recovered_out[1].interp = 2;
+        super::super::vertex_output_interpolation(&mesh_psv, &mut recovered_out).unwrap();
+        assert_eq!(recovered_out.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
+
+        let ps_flat = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 1,
+            row: Some(0),
+            col: 0,
+            cols: 2,
+            usage: 0,
+            half: false,
+        };
+        let ps_front = SigElement {
+            name: "SV_IsFrontFace".into(),
+            index: 0,
+            kind: 13,
+            comp: 5,
+            interp: 0,
+            row: Some(0),
+            col: 2,
+            cols: 1,
+            usage: 1,
+            half: false,
+        };
+        let ps_pos = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let inputs = [ps_flat, ps_front, ps_pos];
+        let mut recovered_in = super::super::signature(&signature(&inputs, true)).unwrap();
+        for e in &mut recovered_in {
+            e.interp = match e.kind {
+                0 => 2,
+                13 => 1,
+                3 => 5,
+                _ => 0,
+            };
+        }
+        let ps_psv = psv(&Psv {
+            stage: 0,
+            flag: false,
+            inputs: &inputs,
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        super::super::signature_interpolation(&ps_psv, &mut recovered_in, true).unwrap();
+        let mode_of = |kind: u8| recovered_in.iter().find(|e| e.kind == kind).unwrap().interp;
+        assert_eq!((mode_of(0), mode_of(13), mode_of(3)), (1, 1, 5));
+    }
+
+    #[test]
     fn md5_core_matches_the_standard() {
         // Standard MD5 of "abc" with standard padding, through md5_block.
         let mut block = b"abc".to_vec();
@@ -484,37 +616,5 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
-    }
-
-    #[test]
-    fn signature_keeps_the_console_element_order_within_a_row() {
-        // Two semantics share row 2 (columns 0 and 3). The module's signature
-        // metadata lists TEXCOORD first and the validator compares the part
-        // to it element by element, so the part must keep that order rather
-        // than sort by column.
-        let el = |name: &str, kind, comp, row, col, usage| SigElement {
-            name: name.into(),
-            index: 0,
-            kind,
-            comp,
-            interp: 1,
-            row: Some(row),
-            col,
-            cols: 1,
-            usage,
-            half: false,
-        };
-        let part = signature(
-            &[el("TEXCOORD", 0, 9, 2, 0, 7), el("COLOR", 0, 9, 2, 3, 8)],
-            true,
-        );
-        let name_at = |i: usize| {
-            let at = 8 + 32 * i;
-            let offset = u32::from_le_bytes(part[at + 4..at + 8].try_into().unwrap()) as usize;
-            let end = part[offset..].iter().position(|&b| b == 0).unwrap();
-            std::str::from_utf8(&part[offset..offset + end]).unwrap()
-        };
-        assert_eq!(name_at(0), "TEXCOORD");
-        assert_eq!(name_at(1), "COLOR");
     }
 }

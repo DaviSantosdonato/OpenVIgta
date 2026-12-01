@@ -24,6 +24,23 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
+/// The same table of strides and format kinds as [`SLOT_STRIDES`], bound for
+/// shaders that only inspect views from descriptor tables (`RootType::Table`).
+/// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
+/// running the full bindless heap buffer sweep.
+pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// Root SRV of guest buffer addresses by resource-heap slot. The first
+/// 64-bit entry holds the title slot count, followed by one address per
+/// title slot and a zero address for an out-of-range index.
+pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
+/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
+/// (After VIctory 4243a96a.)
+pub const VIEW_INTEGER: u32 = 1 << 31;
+/// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
+pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
@@ -37,7 +54,8 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// - the root SRV `t<SLOT_MEMORY>` in [`ROOT_CBV_SPACE`] is a directory of
 ///   [`MEMORY_PAGES`] entries of two dwords, one per 64 KiB of title
 ///   address space: the number of the host copy holding that page (0: none
-///   yet) and the page's byte offset in that copy;
+///   yet; with [`MEMORY_READ_ONLY`]: stores there are dropped) and the page's
+///   byte offset in that copy;
 /// - copy `n` is the raw buffer view at view-heap slot `base + n`, `base`
 ///   the user-data dword of kind [`USER_MEMORY_BASE`]; slot `base` itself
 ///   reads zeros and drops writes;
@@ -47,11 +65,56 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
-/// The root SRV of the host's ray-tracing structure (a top level built with
-/// the host's DXR, `VICTORY_NATIVE_BVH`) for inline ray queries.
-pub const SLOT_TLAS: u8 = 252;
+/// With `VICTORY_SAMPLED_MARKS=1`: the root UAV `u<SLOT_SAMPLED>` in
+/// [`ROOT_CBV_SPACE`], one bit per view heap slot ([`SAMPLED_MARKS`]
+/// dwords), set by every texture read or sample through a slot picked from
+/// the heap. The host reads from it which of the textures shaders pick by
+/// index they use.
+pub const SLOT_SAMPLED: u8 = 251;
+/// Dwords of the [`SLOT_SAMPLED`] buffer: a bit for each of 2^22 slots
+/// (the largest host view heap, raw twins included).
+pub const SAMPLED_MARKS: u32 = 1 << 17;
+/// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
+/// meetings, wait iterations and wait atomics. Ours, not the title's.
+pub const SLOT_MEET: u8 = 252;
+
+/// The root UAV `u<SLOT_PAIR_MISSES>` in [`ROOT_CBV_SPACE`]: where the two
+/// host waves of a console wave note a meeting that ran out (one half waited
+/// its bound for the other, `lower/pair.rs`). [`PAIR_MISS_ENTRIES`] pairs of
+/// dwords: a program's key ([`program_key`] of its container) at entry
+/// `key % PAIR_MISS_ENTRIES`, then the number of waves that ran out. The host
+/// reads it back and names the programs in its frame log.
+pub const SLOT_PAIR_MISSES: u8 = 250;
+/// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
+/// acceleration structures (`VICTORY_HW_RT=1`, `rayquery.rs`): a console
+/// traversal loop lifted to a DXR 1.1 `RayQuery` reads its top-level
+/// structure through a root `RaytracingAccelerationStructure` SRV here, which
+/// the host binds to the host structure it built for the console one the
+/// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
+/// views (250 and up), above any title root parameter.
+/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by
+/// dakisback2/VIctory-Nvidia-Linux 85b0b11b, which used `t240..=t251`.)
+pub const SLOT_TLAS_BASE: u8 = 230;
+/// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
+pub const SLOT_TLAS_MAX: u8 = 241;
+
+/// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
+pub const PAIR_MISS_ENTRIES: u32 = 256;
+
+/// The 32-bit key a translated program notes in [`SLOT_PAIR_MISSES`] by: the
+/// FNV-1a hash of its container's bytes, which the host computes the same way
+/// for the containers it translates.
+pub fn program_key(container: &[u8]) -> u32 {
+    container
+        .iter()
+        .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
+/// In a directory entry's first dword: shaders do not store there by address
+/// (a title buffer the structure builder has not been given to write).
+pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view
@@ -69,28 +132,106 @@ pub const USER_VIEW_ADDRESS: u32 = 0x101;
 /// begins on 16 bytes of its host buffer; the console's root views begin
 /// anywhere (the structure builder's counters sit at addresses ending in
 /// 4 and c). The shader adds the dword to every byte offset through that
-/// view. Asked for every root UAV, and for the root SRVs of programs with
-/// a spilled user-data table.
+/// view. Asked for every root UAV.
 pub const USER_VIEW_BIAS: u32 = 0x103;
-/// The X thread count of a dispatch by threads (`DispatchX` flag 0x20; LNX after DexNom
-/// bc3cd4b): threads past it in the last group return at once. Zero: every thread runs.
+/// `RootType::Other` code of a user-data dword the host computes: the low
+/// 32 bits of the title address in the root view of root parameter `slot`;
+/// [`USER_ROOT_ADDRESS`] + 1: its bits from 32 up. Programs with a spilled
+/// user-data table (the ray-tracing structure builder's) reach what their
+/// root views name as title memory by address ([`SLOT_MEMORY`]): a root view
+/// has no size, and the host's copy of what it names may end in the middle of
+/// it (a structure of megabytes crosses the 4 MiB windows).
+pub const USER_ROOT_ADDRESS: u32 = 0x104;
+/// `RootType::Other` code of a user-data dword the host sets at a dispatch
+/// counted in threads (the console's `DispatchX`): how many of the threads
+/// numbered along X run (0: all of every group). The metadata's `dword` is
+/// the group's width. Asked for by the structure builder's programs
+/// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a draw of a
+/// pixel program translated for the console's sample mask
+/// ([`super::with_pixel_mask`]): bit `i` set when pixel `i` of each 2x2 quad
+/// is drawn (`i` = x & 1 | (y & 1) << 1 in render-target pixels). The
+/// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
+/// one sample keeps a pixel when its sample 0 bit is set.
+pub const USER_PIXEL_MASK: u32 = 0x108;
+
+/// `RootType::Other` code of a user-data dword the host computes (local,
+/// native ray tracing): the view heap slot of the native scenes' lookup
+/// table; the scenes follow it ([`Shader::native_scene`]).
+pub const USER_NATIVE_SCENES: u32 = 0x110;
+/// The most native scenes a lookup table holds.
+pub const NATIVE_SCENES: u32 = 16;
+/// The native traces' instance tables (local, native ray tracing): a ring of
+/// this many, each of `NATIVE_TABLE_BYTES`, in the view heap slot after the
+/// geometry pool; the scenes word's top byte names the one a dispatch reads.
+pub const NATIVE_TABLES: u32 = 16;
+pub const NATIVE_TABLE_BYTES: u32 = 256 << 10;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
+    pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    /// Unordered views in a vertex, geometry or mesh program.
+    pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
+    pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Inline ray tracing (`RaytracingTier1_1`): a ray query (local, native
+    /// ray tracing).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const INT64: u64 = 1 << 20;
+    /// DXR 1.1 inline ray tracing (`RayQuery`), `ShaderFlags` bit 25 (`SFI0` `0x10_0000`).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
-    /// AllocateRayQuery (inline ray tracing, tier 1.1).
-    pub const RAYTRACING_1_1: u64 = 1 << 25;
+}
+
+/// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
+/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
+#[allow(dead_code)]
+pub(crate) mod rq_op {
+    pub const ALLOCATE: u32 = 178;
+    pub const TRACE_INLINE: u32 = 179;
+    pub const PROCEED: u32 = 180;
+    pub const ABORT: u32 = 181;
+    pub const COMMIT_NON_OPAQUE_TRIANGLE: u32 = 182;
+    pub const COMMITTED_STATUS: u32 = 184;
+    pub const CANDIDATE_TYPE: u32 = 185;
+    pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 187;
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 188;
+    pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
+    pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
+    pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
+    pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+    pub const RAY_FLAGS: u32 = 195;
+    pub const WORLD_RAY_ORIGIN: u32 = 196;
+    pub const WORLD_RAY_DIR: u32 = 197;
+    pub const RAY_T_MIN: u32 = 198;
+    pub const CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
+    pub const COMMITTED_RAY_T: u32 = 200;
+    pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
+    pub const CANDIDATE_INSTANCE_ID: u32 = 202;
+    pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+    pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
+    pub const CANDIDATE_OBJECT_RAY_ORIGIN: u32 = 205;
+    pub const CANDIDATE_OBJECT_RAY_DIR: u32 = 206;
+    pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
+    pub const COMMITTED_INSTANCE_ID: u32 = 208;
+    pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
+    pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+    pub const COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
+    pub const COMMITTED_OBJECT_RAY_DIR: u32 = 212;
+    pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
+    pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
 }
 
 pub(crate) struct Types {
@@ -138,6 +279,62 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
+///
+/// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever
+/// view the title has there, and the index comes from data: a record of a mesh long gone, a list
+/// entry nothing wrote. On AMD a raw load through a view that is not raw (typed, structured, a
+/// constant buffer's) has no end: it reads whatever lies there, up to 4 GiB on, and loses the
+/// device where nothing does; and a texture's descriptor read as a buffer's is a wild address.
+/// So the host keeps, for slot `i`, a raw view of the same bytes at this place + `i` (a constant
+/// buffer view of a constant buffer in a title slot, a null raw view of everything else), and
+/// shaders translated while this is set read picked buffers there, and tables' buffers that they
+/// read as raw bytes.
+/// A power of two above every slot index.
+static RAW_VIEWS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone.
+    pub(crate) static RAW_VIEWS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// See [`RAW_VIEWS`].
+pub fn set_raw_views(first: u32) {
+    debug_assert!(first == 0 || first.is_power_of_two());
+    RAW_VIEWS.store(first, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`constants_raw`].
+    pub(crate) static CONSTANTS_RAW_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Renderer port 5 (`VICTORY_PORT_CBV=1`; off by default): constant buffers are read as raw
+/// bytes, a table's through the raw twin of its slot ([`raw_views`]), a root one as a root SRV,
+/// so the host can give the card the title's bytes where they are (16-byte aligned, which a
+/// constant buffer view cannot take) instead of a copy made at every submission. The host's
+/// views must follow: the twin of every constant buffer's slot a raw view of its bytes. Part of
+/// the translation: the shader cache keys on the switch.
+pub fn constants_raw() -> bool {
+    #[cfg(test)]
+    if let Some(on) = CONSTANTS_RAW_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CBV").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// See [`RAW_VIEWS`]: where shaders translated now read the buffers they pick (0: in place).
+pub fn raw_views() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = RAW_VIEWS_HERE.get() {
+        return first;
+    }
+    RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -162,8 +359,8 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
-    /// A store or atomic goes to title memory by raw address.
-    pub writes_guest_memory: bool,
+    /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
+    pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -173,11 +370,8 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
-    /// The program's own LDS, in dwords (the console's bound for its
-    /// accesses; what the translator adds after it is its own).
-    pub lds_program: u32,
-    /// A dword past everything, where out-of-bounds LDS accesses go.
-    pub lds_sink: Option<u32>,
+    /// Of those, the program's own (the first ones; ours follow).
+    pub title_lds_dwords: u32,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -226,14 +420,13 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
-            writes_guest_memory: false,
+            root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
-            lds_program: 0,
-            lds_sink: None,
+            title_lds_dwords: 0,
             lds: None,
             main,
             entry,
@@ -345,13 +538,13 @@ impl Shader {
         h
     }
 
-    /// The handle of the host ray-tracing structure ([`SLOT_TLAS`]).
-    #[allow(dead_code)] // used by the coming traversal rewrite
-    pub fn tlas_handle(&mut self) -> V {
-        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == SLOT_TLAS) {
+    /// The handle of a root `RaytracingAccelerationStructure` SRV at `t<slot>`
+    /// in [`ROOT_CBV_SPACE`], made in the entry block.
+    pub fn root_tlas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_tlas.iter().find(|r| r.0 == slot) {
             return h;
         }
-        let r = self.m.i32(u32::from(SLOT_TLAS));
+        let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
@@ -364,90 +557,130 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        // Resource kind 16: RTAccelerationStructure.
+        // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
         let h = self.annotate(block, h, 16, 0);
-        self.flags |= flags::RAYTRACING_1_1;
-        self.root_srvs.push((SLOT_TLAS, h));
+        self.root_tlas.push((slot, h));
         h
     }
 
-    /// `AllocateRayQuery` with constant ray `flags`: a ray query's handle.
-    #[allow(dead_code)]
-    pub fn ray_query(&mut self, block: usize, flags: u32) -> V {
-        let f = self.m.i32(flags);
-        self.op(
-            block,
-            "allocateRayQuery",
-            Attr::NoUnwind,
-            self.t.i32,
-            178,
-            &[f],
-        )
+    /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`).
+    pub fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f = self.m.i32(const_ray_flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, rq_op::ALLOCATE, &[f])
     }
 
-    /// `RayQuery_TraceRayInline`: starts `rq` on the host structure.
+    /// Starts an inline ray traversal (`dx.op.rayQuery_TraceRayInline`).
     #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)]
-    pub fn trace_ray_inline(
+    pub fn ray_query_trace_inline(
         &mut self,
         block: usize,
         rq: V,
-        flags: V,
-        mask: V,
+        tlas: V,
+        ray_flags: V,
+        instance_mask: V,
         origin: [V; 3],
         tmin: V,
         dir: [V; 3],
         tmax: V,
     ) {
-        let h = self.tlas_handle();
-        let args = [
-            rq, h, flags, mask, origin[0], origin[1], origin[2], tmin, dir[0], dir[1], dir[2], tmax,
-        ];
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         let void = self.t.void;
         self.op(
             block,
             "rayQuery_TraceRayInline",
             Attr::NoUnwind,
             void,
-            179,
-            &args,
+            rq_op::TRACE_INLINE,
+            &[
+                rq,
+                tlas,
+                ray_flags,
+                instance_mask,
+                origin[0],
+                origin[1],
+                origin[2],
+                tmin,
+                dir[0],
+                dir[1],
+                dir[2],
+                tmax,
+            ],
         );
     }
 
-    /// `RayQuery_Proceed`: whether a candidate needs the shader (never, for
-    /// opaque geometry and the flags we pass).
-    #[allow(dead_code)]
+    /// Advances an inline ray query (`dx.op.rayQuery_Proceed.i1`); returns `i1`.
     pub fn ray_query_proceed(&mut self, block: usize, rq: V) -> V {
-        let i1 = self.t.i1;
-        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq])
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i1t = self.t.i1;
+        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, rq_op::PROCEED, &[rq])
     }
 
-    /// `RayQuery_CommittedStatus` (0 nothing, 1 triangle, 2 procedural).
-    #[allow(dead_code)]
-    pub fn ray_query_committed_status(&mut self, block: usize, rq: V) -> V {
+    /// Aborts traversal (`dx.op.rayQuery_Abort`).
+    pub fn ray_query_abort(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, rq_op::ABORT, &[rq]);
+    }
+
+    /// Commits the current non-opaque triangle candidate (`dx.op.rayQuery_CommitNonOpaqueTriangleHit`).
+    pub fn ray_query_commit_non_opaque(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_CommitNonOpaqueTriangleHit",
+            Attr::NoUnwind,
+            void,
+            rq_op::COMMIT_NON_OPAQUE_TRIANGLE,
+            &[rq],
+        );
+    }
+
+    /// Scalar `i32` state getter (`dx.op.rayQuery_StateScalar.i32`).
+    pub fn ray_query_state_i32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         let i32t = self.t.i32;
-        self.op(
-            block,
-            "rayQuery_StateScalar.i32",
-            Attr::ReadOnly,
-            i32t,
-            184,
-            &[rq],
-        )
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq])
     }
 
-    /// `RayQuery_CommittedRayT`.
-    #[allow(dead_code)]
-    pub fn ray_query_committed_t(&mut self, block: usize, rq: V) -> V {
+    /// Scalar `i1` state getter (`dx.op.rayQuery_StateScalar.i1`).
+    pub fn ray_query_state_i1(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i1t = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, opcode, &[rq])
+    }
+
+    /// Scalar `f32` state getter (`dx.op.rayQuery_StateScalar.f32`).
+    pub fn ray_query_state_f32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
         let f32t = self.t.f32;
-        self.op(
-            block,
-            "rayQuery_StateScalar.f32",
-            Attr::ReadOnly,
-            f32t,
-            200,
-            &[rq],
-        )
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, opcode, &[rq])
+    }
+
+    /// Vector `f32` component state getter (`dx.op.rayQuery_StateVector.f32`).
+    pub fn ray_query_state_vec_f32(&mut self, block: usize, rq: V, opcode: u32, comp: u8) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let c = self.m.i8(comp);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, opcode, &[rq, c])
+    }
+
+    /// Matrix `f32` (3x4) element state getter (`dx.op.rayQuery_StateMatrix.f32`).
+    pub fn ray_query_state_matrix_f32(
+        &mut self,
+        block: usize,
+        rq: V,
+        opcode: u32,
+        row: u8,
+        col: u8,
+    ) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let r = self.m.i32(u32::from(row));
+        let c = self.m.i8(col);
+        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, r, c])
     }
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
@@ -477,7 +710,6 @@ impl Shader {
 
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
-    /// A handle to the static sampler at `n`.
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
         let bind = [
             self.m.i32(n),
@@ -503,36 +735,6 @@ impl Shader {
         self.annotate(block, h, 14 | cmp, 0)
     }
 
-    /// A handle to the static sampler at `lo..=hi` picked by `index`: the
-    /// console compiler chooses between two immediate samplers on a branch,
-    /// and D3D12's static sampler registers can be indexed within one range.
-    pub fn sampler_range_handle(&mut self, block: usize, lo: u32, hi: u32, index: V) -> V {
-        let bind = [
-            self.m.i32(lo),
-            self.m.i32(hi),
-            self.m.i32(SAMPLER_SPACE),
-            self.m.i8(3), // sampler
-        ];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        // The index comes from a per-lane branch condition.
-        let f = self.m.bool(true);
-        let h = self.op(
-            block,
-            "createHandleFromBinding",
-            Attr::ReadNone,
-            self.t.handle,
-            217,
-            &[bind, index, f],
-        );
-        let mut cmp = 0;
-        for n in lo..=hi {
-            if self.cmp_samplers >> n & 1 != 0 {
-                cmp = 0x8000;
-            }
-        }
-        self.annotate(block, h, 14 | cmp, 0)
-    }
-
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
@@ -546,6 +748,203 @@ impl Shader {
         )
     }
 
+    /// A ray-tracing structure in the view heap at `index`
+    /// (`RaytracingAccelerationStructure`, resource kind 16; local, native
+    /// ray tracing).
+    pub fn scene_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
+    }
+
+    /// The native scene the console's structure descriptor names (dwords
+    /// `d0`, `d1`: the base address, 40 bits in 256-byte units, in dword 0
+    /// and the low byte of dword 1): looked for in the lookup table at view
+    /// heap slot `base` (a raw buffer: dword 0 the count, then per scene its
+    /// title range [start, end) in 256-byte units, as low dword, high byte,
+    /// low dword, high byte, from byte 16), whose scenes are in the slots
+    /// after it. Gives whether one was found and its handle (scene 0's if
+    /// none).
+    pub fn native_scene(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
+        let (found, index) = self.native_scene_index(block, base, d0, d1);
+        let scene = self.native_scene_at(block, base, index);
+        (found, scene)
+    }
+
+    /// The scene of number `index` in the slots after the lookup table at
+    /// `base` ([`Shader::native_scene`]).
+    pub fn native_scene_at(&mut self, block: usize, base: V, index: V) -> V {
+        let one = self.m.i32(1);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, base, one);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, at, index);
+        self.scene_handle(block, at, false)
+    }
+
+    /// [`Shader::native_scene`]'s lookup: whether one was found, and its
+    /// number (0 if none).
+    pub fn native_scene_index(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
+        use super::bitcode::{Bin, Cast, pred};
+        let i32t = self.t.i32;
+        let table = self.heap_handle_at(block, base, false, false, (11, 0), true);
+        let load = |s: &mut Self, byte: u32| -> [V; 4] {
+            let (at, undef, mask, align) = (s.m.i32(byte), s.m.undef(i32t), s.m.i8(0xF), s.m.i32(4));
+            let res = s.t.res_ret;
+            let r = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, at, undef, mask, align]);
+            [0, 1, 2, 3].map(|k| {
+                let x = s.m.extract(block, r, k);
+                s.m.cast(block, Cast::Bitcast, x, i32t)
+            })
+        };
+        let count = load(self, 0)[0];
+        let ff = self.m.i32(0xFF);
+        let hi = self.m.bin(block, Bin::And, d1, ff);
+        let lo = d0;
+        let mut found = self.m.bool(false);
+        let mut index = self.m.i32(0);
+        for i in 0..NATIVE_SCENES {
+            let [s_lo, s_hi, e_lo, e_hi] = load(self, 16 + 16 * i);
+            // (hi, lo) >= (s_hi, s_lo) and < (e_hi, e_lo).
+            let above = self.m.cmp(block, pred::IUGT, hi, s_hi);
+            let same = self.m.cmp(block, pred::EQ, hi, s_hi);
+            let lo_ge = self.m.cmp(block, pred::IUGE, lo, s_lo);
+            let at_start = self.m.bin(block, Bin::And, same, lo_ge);
+            let from = self.m.bin(block, Bin::Or, above, at_start);
+            let below = self.m.cmp(block, pred::IULT, hi, e_hi);
+            let same_end = self.m.cmp(block, pred::EQ, hi, e_hi);
+            let lo_lt = self.m.cmp(block, pred::IULT, lo, e_lo);
+            let before_end = self.m.bin(block, Bin::And, same_end, lo_lt);
+            let to = self.m.bin(block, Bin::Or, below, before_end);
+            let n = self.m.i32(i);
+            let listed = self.m.cmp(block, pred::IULT, n, count);
+            let inside = self.m.bin(block, Bin::And, from, to);
+            let inside = self.m.bin(block, Bin::And, inside, listed);
+            let t = self.m.bool(true);
+            let first = self.m.bin(block, Bin::Xor, found, t);
+            let take = self.m.bin(block, Bin::And, inside, first);
+            index = self.m.select(block, take, n, index);
+            found = self.m.bin(block, Bin::Or, found, take);
+        }
+        (found, index)
+    }
+
+    /// Adds `value` to counter `dword` of the native traces' counters (a
+    /// raw buffer in the view heap slot after the scenes the lookup table at
+    /// `base` is followed by; local, native ray tracing).
+    pub fn native_count(&mut self, block: usize, base: V, dword: u32, value: V) {
+        let i32t = self.t.i32;
+        let slot = self.m.i32(1 + NATIVE_SCENES);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, base, slot);
+        let h = self.heap_handle_at(block, at, false, false, (11 | 0x1000, 0), true);
+        let (add, byte, undef) = (self.m.i32(0), self.m.i32(4 * dword), self.m.undef(i32t));
+        self.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, undef, undef, value]);
+    }
+
+    /// `WaveIsFirstLane()`.
+    pub fn wave_first(&mut self, block: usize) -> V {
+        self.flags |= flags::WAVE_OPS;
+        let i1 = self.t.i1;
+        self.op(block, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[])
+    }
+
+    /// `WaveActiveCountBits(b)`.
+    pub fn wave_count(&mut self, block: usize, b: V) -> V {
+        self.flags |= flags::WAVE_OPS;
+        let i32t = self.t.i32;
+        self.op(block, "waveAllOp", Attr::NoUnwind, i32t, 135, &[b])
+    }
+
+    /// A ray query (`RayQuery<flags>`): its handle. Declares inline ray
+    /// tracing.
+    pub fn ray_query(&mut self, block: usize, flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_1_1;
+        let f = self.m.i32(flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[f])
+    }
+
+    /// `TraceRayInline` of ray query `query` into `scene` (a [`Shader::scene_handle`]):
+    /// `ray` is origin x y z, t min, direction x y z, t max.
+    pub fn trace_ray_inline(&mut self, block: usize, query: V, scene: V, flags: V, mask: V, ray: [V; 8]) {
+        let mut args = vec![query, scene, flags, mask];
+        args.extend(ray);
+        let void = self.t.void;
+        self.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+    }
+
+
+    /// `CommittedStatus()`: 0 nothing, 1 a triangle, 2 a procedural primitive.
+    pub fn ray_query_committed_status(&mut self, block: usize, query: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query])
+    }
+
+    /// A candidate's value of a ray query: `CandidateInstanceID()` (202),
+    /// `CandidateGeometryIndex()` (203), `CandidateInstanceContributionToHitGroupIndex()` (214).
+    pub fn ray_query_candidate(&mut self, block: usize, query: V, op: u32) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[query])
+    }
+
+    /// `CandidateTriangleRayT()`.
+    pub fn ray_query_candidate_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[query])
+    }
+
+    /// `CommittedTriangleBarycentrics()[component]`.
+    pub fn ray_query_committed_barycentric(&mut self, block: usize, query: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[query, c])
+    }
+
+    /// `CommittedObjectToWorld3x4()[row][column]` (`op` 188) and the like.
+    pub fn ray_query_matrix(&mut self, block: usize, query: V, op: u32, row: u32, column: u8) -> V {
+        let f32t = self.t.f32;
+        let (r, c) = (self.m.i32(row), self.m.i8(column));
+        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, op, &[query, r, c])
+    }
+
+    /// The native traces' geometry pool and instance tables (raw views in
+    /// the view heap slots after the counters, past the lookup table at
+    /// `base`).
+    pub fn native_geometry(&mut self, block: usize, base: V) -> (V, V) {
+        let (k2, k3) = (self.m.i32(2 + NATIVE_SCENES), self.m.i32(3 + NATIVE_SCENES));
+        let (a, b) = (self.m.bin(block, super::bitcode::Bin::Add, base, k2), self.m.bin(block, super::bitcode::Bin::Add, base, k3));
+        let pool = self.heap_handle_at(block, a, false, false, (11, 0), true);
+        let tables = self.heap_handle_at(block, b, false, false, (11, 0), true);
+        (pool, tables)
+    }
+
+    /// `CandidateTriangleBarycentrics()[component]`.
+    pub fn ray_query_candidate_barycentric(&mut self, block: usize, query: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[query, c])
+    }
+
+    /// `CandidateTriangleFrontFace()`.
+    pub fn ray_query_candidate_front_face(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[query])
+    }
+
+    /// `CommittedTriangleFrontFace()`.
+    pub fn ray_query_committed_front_face(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[query])
+    }
+
+    /// `CommitNonOpaqueTriangleHit()`.
+    pub fn ray_query_commit(&mut self, block: usize, query: V) {
+        let void = self.t.void;
+        self.op(block, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
+    }
+
+    /// `CommittedRayT()`.
+    pub fn ray_query_committed_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query])
+    }
+
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
     /// the index may differ between lanes (`NonUniformResourceIndex`).
     pub fn heap_handle(
@@ -556,20 +955,28 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+    }
+
+    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
+    /// ([`raw_views`]).
+    pub fn heap_handle_at(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        bounded: bool,
+    ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        // (the raw twins of buffer views lie past it: such an index comes bounded)
+        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            let v = self.op(
-                block,
-                "binary.i32",
-                Attr::ReadNone,
-                i32t,
-                40,
-                &[index, null],
-            );
+            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
             v
         } else if sampler {
@@ -580,14 +987,7 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            let v = self.op(
-                block,
-                "binary.i32",
-                Attr::ReadNone,
-                i32t,
-                40,
-                &[index, last],
-            );
+            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
             v
         } else {
@@ -613,6 +1013,27 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.pixel {
+            // Reading a per-vertex value with attributeAtVertex needs a
+            // constant input, even when the source declaration was smooth.
+            // D3D requires all components packed into the same register to
+            // share a mode, including the ones the shader never reads.
+            for index in 0..self.inputs.len() {
+                let unused = &self.inputs[index];
+                if unused.kind != 0 || unused.usage != 0 || unused.row.is_none() {
+                    continue;
+                }
+                let mut modes = self.inputs.iter()
+                    .filter(|e| e.row == unused.row && e.usage != 0)
+                    .map(|e| e.interp);
+                if let Some(mode) = modes.next()
+                    && (mode == 1 || unused.comp == 9)
+                    && modes.all(|other| other == mode)
+                {
+                    self.inputs[index].interp = mode;
+                }
+            }
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -623,17 +1044,26 @@ impl Shader {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::RAYTRACING_TIER_1_1, used.raytracing_tier_1_1),
             ] {
                 if !used {
                     self.flags &= !flag;
                 }
             }
+        }
+        // Unordered views outside pixel and compute programs (memory by
+        // address), as DXC counts them: ranges declared below, not views
+        // picked from the heap (VIctory a1a2077a).
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        if !self.root_uavs.is_empty() && !self.pixel && !compute {
+            self.flags |= flags::UAVS_EVERY_STAGE;
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -645,6 +1075,7 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.root_tlas.is_empty()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -700,51 +1131,67 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
+            let mut list = Vec::new();
             if !self.root_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
-                let mut list = Vec::new();
-                let rtas = self
-                    .m
-                    .named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
-                let rtas = self.m.ptr(rtas);
-                let rtas = self.m.undef(rtas);
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
-                    // 16: a ray-tracing structure; 11: a raw buffer.
-                    let (var, shape) = if slot == SLOT_TLAS {
-                        (rtas, 16)
-                    } else {
-                        (u, 11)
-                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
-                        Some(self.m.md_value(var)),
+                        Some(self.m.md_value(u)),
                         Some(empty),
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, shape)),
+                        Some(i32c(&mut self, 11)),
                         Some(i32c(&mut self, 0)),
-                        // A ray-tracing structure: element type (tag 0) u32 (5).
-                        if slot == SLOT_TLAS {
-                            let tag = i32c(&mut self, 0);
-                            let u32k = i32c(&mut self, 5);
-                            Some(self.m.md_node(vec![Some(tag), Some(u32k)]))
-                        } else {
-                            None
-                        },
+                        None,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: shape,
+                        dxil_kind: 11,
                     });
                 }
+            }
+            if !self.root_tlas.is_empty() {
+                let ty = self
+                    .m
+                    .named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                // Extra tag 0 (ElementType) = 4 (I32), as DXC writes it.
+                let e0 = Some(i32c(&mut self, 0));
+                let e4 = Some(i32c(&mut self, 4));
+                let elem_ty = self.m.md_node(vec![e0, e4]);
+                for (slot, _) in self.root_tlas.clone() {
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 16)),
+                        Some(i32c(&mut self, 0)),
+                        Some(elem_ty),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 16,
+                    });
+                }
+            }
+            if !list.is_empty() {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
@@ -827,15 +1274,6 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
-        // DXIL requires every signature element packed into the same row to
-        // share one interpolation mode. Integer / SV_IsFrontFace elements must
-        // stay constant (1); otherwise a read element's mode wins over unread
-        // siblings in the same row.
-        if self.pixel {
-            reconcile_row_interp(&mut self.inputs);
-        } else if graphics {
-            reconcile_row_interp(&mut self.outputs);
-        }
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.
@@ -971,6 +1409,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.single_latches();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -986,11 +1425,17 @@ impl Shader {
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
+        if self.flags & flags::UAVS_EVERY_STAGE != 0 {
+            features |= 0x4;
+        }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
         }
         if self.flags & flags::TYPED_UAV_LOADS != 0 {
             features |= 0x800;
+        }
+        if self.flags & flags::ROVS != 0 {
+            features |= 0x1000;
         }
         if self.flags & flags::WAVE_OPS != 0 {
             features |= 0x4000;
@@ -1000,6 +1445,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
@@ -1012,10 +1460,6 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
-        }
-        // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1.
-        if self.flags & flags::RAYTRACING_1_1 != 0 {
-            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);
@@ -1137,15 +1581,7 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
 mod tests {
     use super::*;
 
-    fn elem(
-        name: &str,
-        kind: u8,
-        comp: u8,
-        interp: u8,
-        row: u32,
-        col: u8,
-        usage: u8,
-    ) -> SigElement {
+    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
         SigElement {
             name: name.into(),
             index: 0,

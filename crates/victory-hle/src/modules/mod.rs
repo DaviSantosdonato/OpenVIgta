@@ -11,6 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -18,9 +19,12 @@ pub mod dsp;
 pub mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
+pub mod xboxbvh_native;
 #[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+#[cfg(windows)]
+pub mod icon;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
@@ -28,10 +32,18 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+pub mod rpcrt4;
 pub mod speech;
+#[cfg(windows)]
+pub mod theme;
 pub mod storage;
 pub mod xasync;
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xg;
+#[cfg(windows)]
+pub mod xaudio2;
+pub mod xcurl;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
@@ -61,6 +73,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(media::module());
     #[cfg(windows)]
+    all.push(media::readers());
+    #[cfg(windows)]
+    all.push(xaudio2::module());
+    all.push(xcurl::module());
+    #[cfg(windows)]
     all.push(dstorage::module());
     #[cfg(windows)]
     all.push(files::module());
@@ -68,13 +85,15 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
+    all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Hardware ray tracing (`VICTORY_HW_RT=1`): the title's `XboxBvhBuilder.dll` is ours.
     #[cfg(windows)]
-    if fidelityfx::serving() {
-        all.push(fidelityfx::module());
+    if victory_gpu::hwrt::requested() {
+        all.push(xboxbvh::module());
     }
     all
 }

@@ -1,12 +1,17 @@
-# LNX-victory
+# LNX-victory: one port, everything merged
 
-A fork of [victory-gta6](https://github.com/fxceless/victory-gta6) (itself a fork
-of [VIctory](https://github.com/Marvisak/VIctory)), the compatibility layer that
-runs an Xbox Series title natively on Windows from files the user supplies.
-This fork is tuned for **8 GB NVIDIA cards** (tested on an RTX 5060 Ti 8 GB,
-Ryzen 5 9600X, 32 GB RAM, Windows 11).
+> ⚠️ New features land in [`one`](https://github.com/Linox-IDK/LNX-victory/tree/one) first;
+> [`main`](https://github.com/Linox-IDK/LNX-victory/tree/main) gets them once they have been played. Since
+> 2026-12-01 `main` is `one` (the older `main`, stable but far slower and rougher, is commit `541f07ea6`).
 
-Discord Server: [LNX-Victory](https://discord.gg/fgyJvAacxV)
+LNX-victory runs an Xbox Series title natively on Windows from files you supply.
+It is a compatibility layer (console AMD wave64 shaders translated to DXIL, the console's
+runtime rebuilt on Direct3D 12). This branch, `one`, merges the active forks into a single
+port and adds **LNX-VI**, a small launcher, plus a preload step that compiles shaders
+before you play. It is tuned for **8 GB NVIDIA cards**. It was tested on an RTX 5060 Ti 8 GB
+with a Ryzen 5 9600X, 32 GB RAM and Windows 11.
+
+Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 
 > 🙋 **Looking for testers with stronger PCs.** Every number here comes from one mid-range PC
 > (RTX 5060 Ti 8 GB on PCIe 4.0 x8, Ryzen 5 9600X, 32 GB RAM). Both the CPU and the card are near
@@ -14,280 +19,264 @@ Discord Server: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 > (12 GB or more, RTX 4070/4080/4090/5070/5080/5090), a faster CPU (more cores or X3D) or a full
 > PCIe x16 slot. Join the Discord and post your specs, the fps on the overlay and the log.
 
-**This repository contains no game files, code or assets.** You need your own
-copy. Not affiliated with or endorsed by the title's publisher.
+## At a glance (2026-12-01)
 
-> 🧪 **Newest work: the [`one`](https://github.com/Linox-IDK/LNX-victory/tree/one) branch.** It merges the
-> active ports (VIctory-NVIDIA and fxceless; foxhound next), has ray tracing on, a shader preload window and
-> the LNX-VI launcher. It is **unstable**: expect glitches. This `main` branch is the older, more stable one.
+<table>
+<tr><td colspan="3"><b>LNX-victory</b> &nbsp; <code>Windows</code> <code>NVIDIA</code> <code>AMD: runs, not tuned</code>
+&nbsp; <b>Playable</b>: story and free roam &nbsp; <code>RT ON</code> (native, RT cores)</td></tr>
+<tr><td>Frame rate</td><td><code>████████░░░░░░░░░░░░</code></td><td><b>22-23 fps</b> standing, 14-21 driving;
+45-47 / 28-41 with frame gen 2x</td></tr>
+<tr><td>Image</td><td><code>██████████░░░░░░░░░░</code></td><td>Series S profile, DLSS Ultra Performance or
+Performance: soft; speckles on car paint at night</td></tr>
+<tr><td>Memory use</td><td><code>████████████████░░░░</code></td><td><b>6.4 GB</b> VRAM (up to 7.8 of 8),
+<b>22 GB</b> committed (RAM + page file)</td></tr>
+<tr><td>Stutter</td><td><code>████████████████░░░░</code></td><td>after <code>-WarmAll</code>: 0 pipeline freezes,
+about 2-3 frames over 100 ms a minute</td></tr>
+<tr><td>Stability</td><td><code>████████████████░░░░</code></td><td>sessions of 20 min and more without a crash;
+a 4K output runs out of memory on 8 GB</td></tr>
+</table>
 
-## Where it stands (2026-11-25, evening)
+Measured on one PC: RTX 5060 Ti 8 GB (PCIe 4.0 x8), Ryzen 5 9600X, 32 GB RAM, Windows 11. Bars: fps
+out of 60, memory out of 8 GB; image, stutter and stability are rough marks. Better PCs: see above.
 
-**Reaches gameplay (the prison yard, "Move around") at about 4 fps on an 8 GB RTX 5060 Ti.** Series X
-profile, 1080p output.
+**This repository contains no game files, code or art.** You need your own legally obtained
+copy. Not affiliated with or endorsed by the title's publisher, Microsoft, NVIDIA or AMD.
+No online play.
 
-| Stage | State |
+## What is in `one`
+
+`one` is built on **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**,
+the fastest-moving trunk, with the following on top:
+
+| From | What |
 | --- | --- |
-| Boot, menus | works, 30 fps |
-| Opening cutscene, prison yard | plays in 3D: hair, haze, sun shafts, textures |
-| Frame rate in the world | 3.3-4.6 fps (was 1.3): `VICTORY_CARD_FETCH_INFLIGHT` off (it tripled GPU time, a VItoriaBr finding) and `VICTORY_TEXTURE_NO_WAIT=1` |
-| Textures | fixed for 8 GB cards: the texture-skip switch now really works (~4 GB of card memory saved) |
-| Shaders | 268 translator tests pass; 245 of 26,599 shaders do not translate (was 337); in a run only 2-4 compute programs fail, no pipeline is refused |
-| Ray tracing | its structure builder now gets all 53 pipelines, but the title crashes when it runs, so it stays off |
-| Shadowed areas, skin | lit by a constant ambient floor (from Belobug/VIctory-Belobug-AMD, `VICTORY_AMBIENT`) until ray-traced light runs |
-| Stability | no driver hang or device loss; no crash with default settings |
+| **VIctory-NVIDIA** (base) | hardware ray tracing (`VICTORY_HW_RT=1`, off by default), shader and pipeline preload with a progress window, pipeline book (`victory warm --used`), DLSS / DLSS frame generation through Streamline, FSR 3 frame generation, F1 menu |
+| **[fxceless](https://github.com/fxceless/victory-gta6)** | the console's own ray tracing **on by default** (`VICTORY_BVH_BUILDER=1`): RT lighting, shadows, lit skin; water light (`VICTORY_WATER_LIGHT=1`) |
+| **[Yorivel's native DXR](https://github.com/Yorivel/VIctory-NVIDIA/tree/native-rt-wip)** | **ray tracing on the card's RT cores** (`VICTORY_BVH_NATIVE=1`, `VICTORY_RT_NATIVE_TRACE=3`, `VICTORY_BVH_CONSOLE=0`): the title's structures built as DXR, its traversal loops as ray queries. About twice the frame rate of the console walk, and no zero reads from title memory |
+| **[foxhound](https://github.com/readmet3xt-lab/foxhound)** (picks) | exact NVIDIA forms of max/min/med3 and the legacy product (`VICTORY_HOST_FLOAT`, faster lighting); the last particle emitter widened |
+| **LNX (this fork)** | `VICTORY_RESIDENT_AT_CREATE=1`: new memory is resident when made (no `MakeResident` stalls, which took 160 s in one 8 GB run); the preload must finish before the game starts; 8 GB texture settings (below); the LNX-VI launcher |
 
-## What this fork adds
+**Graphics cards:** NVIDIA comes first. AMD and FSR support stays in, so RTX 20/30 owners
+without DLSS frame generation can use FSR frame generation (`-FgType fsr4` / F1). Radeon
+cards are **not** optimised or tested.
 
-- **Texture memory for 8 GB cards** (`VICTORY_TEXTURE_SKIP_MIPS=1`): big
-  block-compressed textures become tiled resources with memory only from
-  their second level down (about 4x less each); views clamp sampling there.
-  Reserved textures take the default alignment (the title's 4 KiB alignment
-  made every one fail before).
-- **Shader work merged from the other ports**: fxceless's latest main (first room
-  rendering, skin and hair textures, levels on demand, in-flight copy-back,
-  depth bounds), Zettrox/ztrx pull requests (permlane16/x16, 20+ VALU
-  instructions, 64-bit shifts and mul_hi without INT64, wave64 barriers,
-  ds_permute across two waves, a 256-thread GPU compare shader, LTO build),
-  24+ upstream VIctory fixes (f16 interpolation op_sel/omod/clamp, helper-lane
-  first-lane reads, normalized buffer ends, quadmask, ...), VItoriaBr fixes
-  (signature-row interpolation modes, immediate-sampler ranges, calculateLOD
-  on arrays, XMA wraps).
-- **LDS bounds** (on by default): console LDS accesses past the program's own
-  LDS read 0 and drop their writes, as the console does (`VICTORY_LDS_BOUNDS=0`
-  turns it off).
-- **32-lane GPUs** (`VICTORY_LDS_REGION_RACE=1`): programs that needed 64-lane
-  waves for LDS shared inside a lane branch run as two waves of 32; this is
-  what lets the shadow and ray-tracing builder programs get pipelines on NVIDIA.
-- **Shader cache that survives rebuilds**, **offline pre-compiling**
-  (`VICTORY_WARM_CACHE=1`), **pipeline builders that are not starved**,
-  the **R9G9B9E5 colour fix**, **Series S** composition.
-- **Ambient light floor** (from [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)):
-  after the title's screen-probe resolve, its indirect diffuse light is a
-  constant (`VICTORY_AMBIENT=<level>`, 0.6; `off` keeps the title's), so faces
-  and shaded sides are no longer black.
-- **Diagnostics**: every silent draw drop names its reason;
-  `VICTORY_PSO_DUMP=<dir>` saves the blocks of the console pipeline calls
-  0x1c8/0x218 that are not implemented yet (16,000+ calls a run).
+## Where it stands (2026-12-01)
 
-## Settings we run with
+| | |
+| --- | --- |
+| Story | prologue and city intro done, free roam reached |
+| Rendering | ray tracing on, **native (RT cores)**: lights, shadows, skin |
+| FPS (RTX 5060 Ti 8 GB, Series S, DLSS Ultra Performance preset L) | **native RT: 22-23 fps (45-47 with frame gen 2x)**. Console RT walk: 8-13 fps |
+| Limit now | both sides at once: the submitting thread is busy all frame (about 34 ms: refreshes 11, card copies 7, write watch 4) and the card is about 90 % busy (33-35 ms in the title's 235 lists, spread thin: the largest is 2.5 ms) |
+| Stability | long sessions work |
 
-Series X profile, `VICTORY_DISPLAY_MODE=1920x1080`, `VICTORY_RELAY=2`,
-`VICTORY_WIDE_BACK=1`, `VICTORY_WIDE_REFRESH=1`, `VICTORY_WIDE_MERGE=1`,
-`VICTORY_CARD_REHASH_RUNS=1`, `VICTORY_JOIN_COPIES=1`,
-`VICTORY_PIPELINE_WAIT_MS=50`, `VICTORY_SHADER_LOOP_LIMIT=1024`,
-`VICTORY_TEXTURE_SKIP_MIPS=1`, `VICTORY_TEXTURE_NO_WAIT=1`,
-`VICTORY_CARD_FETCH_INFLIGHT=0` (on, it saves copy-back time but the GPU takes
-~600 ms instead of ~100), `VICTORY_LDS_REGION_RACE=1`, `VICTORY_FIRSTLANE_OWN=1`.
+Known issues:
+- **Black patches on characters** with the console RT walk: rays read title memory the
+  write watch could not answer for, and got zeros. Native RT does not read it that way;
+  for the console walk `VICTORY_RT_FAULT_UNWATCHED=1` takes those pages.
+- A new cache folder needs the **pipeline book** (`pipelines\known-*.bin`,
+  `early-pipelines.txt`, `slow-pipelines.txt`) from an older cache, or the first run builds
+  thousands of pipelines in game and stays black.
+- **White textures on 8 GB cards** come from VIctory-NVIDIA's automatic "levels on demand"
+  mode, which turns off the small-texture fallback. Fix: `VICTORY_LEVELS_ON_DEMAND=0`
+  (the recommended settings below include it).
+- Pause menu and map render the full world with RT behind them. Making them faster is planned.
+- **Speckled car paint at night** (red/teal grain, a checkered strip on the sill) and some
+  billboards drawn black or grey: seen in a DLSS Performance drive, not yet looked at.
 
-## Known problems
+Tried on the 8 GB 5060 Ti (PCIe 4.0 x8) with native RT, no gain, so you need not try them again:
+`VICTORY_CARD_BUFFERS_MB=2048` (all 3,420 title buffers, 947 MB, are on the card already),
+the same with `VICTORY_TEXTURE_ROOM_PERCENT=70`, and `VICTORY_CARD_WINDOWS_MB=768` (windows
+of title memory on the card: 770 MB moved, the card's time stayed at 35 ms). Before that:
+`VICTORY_RANGE_MEMO`, `VICTORY_REFRESH_FRONT`, `VICTORY_WIDE_THREADS=6`.
 
-- Dark shadows and black skin: the ray-tracing structure builder
-  (`VICTORY_BVH_BUILDER=1`) runs but the title crashes about a minute later;
-  the builder programs that run through the LDS race shortcut are the suspect.
-- Shadows show blocky tile edges (same cause).
-- Device methods 0x1c8 and 0x218 (pipelines from console-compiled pieces)
-  are not implemented: 16,000+ calls a run fail and the title goes without
-  those pipelines.
-- The GPU takes ~500 ms a frame now that far more is drawn.
-- Still images can flicker with another copy of themselves.
+## Recommended settings for 8 GB cards
+
+```powershell
+$env:VICTORY_BVH_BUILDER = '1'            # the title's ray tracing on
+$env:VICTORY_BVH_NATIVE = '1'             # ... built as DXR on the RT cores
+$env:VICTORY_RT_NATIVE_TRACE = '3'        # ... traced with ray queries
+$env:VICTORY_BVH_CONSOLE = '0'            # ... the console builder off
+$env:VICTORY_FILL_TITLE = '1'; $env:VICTORY_PLACED_READS = '1'; $env:VICTORY_RELAXED_CAST = '0'
+$env:VICTORY_ASK_FIRST = '1'; $env:VICTORY_OFF_LINE = '1'   # +3% (less submit work)
+$env:VICTORY_DLSS_PRESET = 'l'            # NVIDIA's Ultra Performance model
+$env:VICTORY_WATER_LIGHT = '1'
+$env:VICTORY_RESIDENT_AT_CREATE = '1'     # no residency stalls
+$env:VICTORY_LEVELS_ON_DEMAND = '0'       # small textures instead of white ones when memory is full
+$env:VICTORY_TEXTURE_ROOM_PERCENT = '85'  # 90 with frame gen went past the budget on 8 GB
+$env:VICTORY_PIPELINE_WORKERS = '4'       # keeps RAM in check while shaders compile in game
+$env:VICTORY_PRELOAD_JOBS = [Environment]::ProcessorCount   # preload on every thread
+.\scripts\play-nvidia.ps1 -Exe <your game folder>\<game exe> -SeriesS -Dlss ultra-performance -Preload
+```
+
+Series S with DLSS Ultra Performance gives the best frame rate so far. Use frame gen 2x on
+RTX 40/50. Use `-FgType fsr4` on older cards.
+
+## Precompiling with a visible window (preload)
+
+Compiling shaders while you play causes stutter and missing objects. With `-Preload` (or
+F1 > PRELOAD SHADERS) the port does all of it **before** the game starts:
+
+1. **Shaders:** every shader of the title is translated.
+2. **Pipelines:** the pipelines the game made in earlier runs (the pipeline book) are built.
+3. **Library:** what the game needs while loading is stored where it loads from at start.
+
+A progress window over the game's own splash screen shows the stage, a progress bar and an
+estimate of the time left. The console window shows the full log.
+
+- The game **only starts when the preload is finished** (or you choose to skip it).
+  Closing the window keeps what is done, and the next preload goes on from there.
+- It runs on all CPU threads (`VICTORY_PRELOAD_JOBS`, like `nproc` on Linux).
+- The first preload of a build takes a long time (about 70,000 pipelines; over an hour on a
+  6-core CPU). After that it only builds what is new. A new build or graphics driver may need
+  a new preload.
+
+### Full warm-up against freezes (`-WarmAll`, optional)
+
+A normal preload builds only the pipelines **earlier runs drew with** (about 2,400 of the
+83,500 the title creates). Every other one is compiled the first time a draw needs it, which
+freezes the game for 0.5 to 5 seconds (and longer while the PC is short of memory). Once:
+
+```powershell
+.\scripts\play-nvidia.ps1 -Exe <your game folder>\<game exe> -SeriesS -Dlss performance -WarmAll
+```
+
+It builds every known pipeline and exits; then play as usual. Measured on a Ryzen 5 9600X with
+an RTX 5060 Ti: 21 minutes, 72,061 pipelines, the NVIDIA shader cache grew by 1.5 GB. In the
+next run at the same spot: **no in-play pipeline waits** (before: a 4-5 s freeze in nearly every
+run), longest frame 131 ms against 4,000-5,400. Use the same switches as when you play (they
+are part of the shaders' keys), and run it again after a new build or graphics driver.
+
+### Driving test after `-WarmAll` (2026-12-01)
+
+DLSS Performance (preset K), frame gen 2x, native RT, borderless fullscreen
+(`VICTORY_FULLSCREEN=1`), and short pipeline waits so a missing pipeline costs a frame instead of a freeze:
+
+```powershell
+$env:VICTORY_PIPELINE_WAIT_MS = '30'   # default 500 a frame
+$env:VICTORY_SCREEN_WAIT_MS = '60'     # default 10,000 for passes over the screen
+$env:VICTORY_MEMORY_FLOOR_MB = '0'     # compiles not held one at a time when free RAM is low
+```
+
+A 19-minute run with a recorded drive at night (side streets, a main road, a parking garage, on foot):
+
+| | |
+| --- | --- |
+| fps (overlay) | driving 14-21 (28-41 with frame gen), in the garage 14-17, phone open 26 (52) |
+| In-play pipeline waits | **0** in the whole run (before `-WarmAll`: 0.8-5 s freezes when driving into new areas) |
+| Frames over 100 ms | 10 in the 4 minutes around the drive, longest 233 ms (one 583 ms when the clip was being saved) |
+| Whole run | 28 frames over 100 ms in 18 minutes; the longest (2.3 s) was while loading in |
+
+### PortWatch settings on 8 GB (2026-12-01): too much
+
+PortWatch's test (2560x1440 rendered, 3840x2160 output, DLSS Quality, no frame generation), new
+game, native RT, same PC: the opening titles ran at 26 fps, the prologue at about **7 fps**
+(median frame 137 ms, 730 frames over 100 ms in 2 minutes) with textures missing on scene changes.
+The card had **12.5 GB in use against a budget of 6.6 GB** (the rest in shared PC memory), 20,000
+texture uploads refused for want of room, 10,700 waiting. After 7 minutes it stopped: "a host
+command list did not close (0x8007000E)", out of memory. 
+
+The same with **ray tracing off** (`VICTORY_BVH_BUILDER=0`), new game again: it looks close
+(the title falls back to its own shadow maps, screen-space reflections and baked light; at night
+lamps and headlights do most of the lighting), **about 4 GB less card memory** (8.9 GB at most against
+12.5, budget 6.8) and 27 GB committed against 32. Still too slow: the prologue at **9-15 fps**
+(median frame 72 ms, 349 frames over 100 ms in 2.5 minutes), 82,000 texture uploads refused. After
+4 minutes it stopped when a cutscene movie started: "a host command list did not close
+(0x80070057)", an invalid command, not memory (not looked at yet).
+
+A 4K output needs a 12 GB card or more, with or without ray tracing; on 8 GB use Series S with
+DLSS Performance or Ultra Performance.
+
+Seen in the clip: grainy speckles on car paint at night (worst on the sides, a checkered
+strip along the sill), and some billboards and overhead signs drawn as plain black or grey
+panels. Both still to look at.
+
+The preload system is VIctory-NVIDIA's (GPL-3.0), credited below.
+
+## LNX-VI launcher (`launcher/`)
+
+A small launcher for this port, written in Rust (egui, OpenGL renderer, about 150 MB of RAM).
+
+- **Library:** one game. Its name, icon and splash are read **from your installed copy at
+  start**, so none of them are in this repository.
+- **Profiles:** your own launch profiles. **Every port built on the PC is detected
+  automatically** (any folder with `target\release\victory.exe` and a `scripts` folder), so
+  other people's ports start from it too.
+- **Auto update:** fetches the port folder's branch from LNX-victory. When there are new
+  commits, it pulls them (fast-forward only, never over local changes) and rebuilds. It
+  waits while the game runs.
+- **Verify integrity:** checks the game folder against a reference list (SHA-256 of every
+  small file, sampled SHA-256 of the large packs). A different version, a modified exe or
+  extra files are reported as not supported. The reference list is made on the maintainer's
+  PC (`launcher --make-reference`) and is not published.
+- **Tabs:** GAMES, UPDATE LOG (coming), SETTINGS, with smooth, light animations. The
+  progress panel (`progress.txt`) shows how far the port is.
+- **Legal page:** not affiliated with anyone, no game files, bring your own copy, no
+  warranty.
+
+Build it:
+
+```powershell
+cd launcher
+cargo build --release
+```
+
+### Art: bring your own
+
+**No art is shipped.** Game art and logos belong to their owners, and publishing them would get
+this repository taken down. You set the art up yourself:
+
+1. **From your game files (automatic).** Set the game folder in SETTINGS > BROWSE. At every
+   start the launcher reads these images from it, and they never leave your PC:
+   - `xbs_logo_150.png`: the game icon in the library
+   - `xbs_splash.png`: the big background picture (it already holds the title, so no
+     separate title is drawn)
+   - the game's name, from `MicrosoftGame.Config`
+2. **Your own images (optional).** Put PNG files in `launcher\assets\` (next to the exe, or
+   in the launcher folder). You can make them from your game files, crop and edit them with
+   any image editor, or use anything you like:
+
+   | File | Where it shows |
+   | --- | --- |
+   | `icon.png` | the launcher's mark, top left, and the taskbar icon |
+   | `icon.ico` | the icon built into `launcher.exe` (needed at build time) |
+   | `gameicon.png` | the library icon, used when `xbs_logo_150.png` is not found |
+   | `background.png` | the background, used when `xbs_splash.png` is not found |
+   | `title.png` | a title logo drawn over the background (only without the splash) |
+   | `pfp.png` | your profile picture, top right |
+
+   Any file left out simply isn't drawn. `assets\` is in `.gitignore`, so your art stays
+   out of commits.
+
+## Building the port
+
+```powershell
+cargo build --release
+```
+
+You need the Rust toolchain, a recent NVIDIA driver, and the NVIDIA Streamline SDK
+binaries (`VICTORY_STREAMLINE_DIR`) for DLSS.
 
 ## Credits
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and
-  contributors: the base of everything (GPL-3.0-or-later, as is this fork).
-- **[victory-gta6](https://github.com/fxceless/victory-gta6)** by fxceless:
-  the world rendering, lighting and speed work this fork builds on.
-- **[VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** by Belobug (ambient light floor),
-  **[VItoriaBr](https://github.com/uiliannn/VItoriaBr)** by Uilian (shader fixes, the 5060 Ti preset findings),
-  **[ztrx](https://github.com/Zettrox/ztrx)** by Zettrox (pull requests).
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors, used as a reference.
-- Changes developed with [Claude Code](https://claude.com/claude-code).
+This is a tree of other people's work with a little on top. The history is kept.
 
-* * *
-
-# VIctory, as this fork runs it
-
-Runs an Xbox Series X|S title natively on Windows, from files the user
-supplies.
-
-The title's x86-64 code runs unchanged inside our process; VIctory supplies
-the platform underneath it and converts the title's data, ahead of time where
-it can and on first use where it must (shaders). See
-[docs/architecture.md](docs/architecture.md).
-
-
-## Status (2026-11-25, LNX-victory)
-
-- Series S + host FSR: 7-8 fps on an RTX 5060 Ti 8 GB, GPU ~66% busy (CPU-side bound).
-- NPC faces lit by the skin fill; player skin still black; ambient 0.6 makes the fog glow
-  (0.25 clears the haze but skin goes dark): separate fog and skin levels next.
-
-## Status (2026-11-24, LNX-victory)
-
-**Not playable yet, but the world renders.** The title boots, runs its menus
-at 30 fps, plays its opening cutscene in 3D and reaches the first gameplay.
-
-| Stage | State |
-| --- | --- |
-| Boot, first-boot screens (accessibility, language, settings, legal) | works, 30 fps |
-| Intro video with sound | works |
-| Start screen, profile and saves | works |
-| Loading into the world (about 50 s) | works |
-| Opening cutscene | plays in 3D with correct colours; title and credit cards render |
-| First gameplay (prison) | reached; characters, cars, sky and sunlight draw; about 2.5 fps on average, 4-4.6 fps in lighter shots |
-
-Tested on: Windows 11, NVIDIA RTX 5060 Ti 8 GB, Ryzen 5 9600X, 32 GB RAM,
-Series X profile, 1080p output. No driver hang or device loss in our runs
-(with `VICTORY_SHADER_LOOP_LIMIT=1024`).
-
-What each part does today and what it still needs:
-
-| Subsystem | Today | Needs |
-| --- | --- | --- |
-| Loader | Runs the title's executable and its DLLs in our process; crash reports name the faulting code and are kept in `crashes.log` | – |
-| Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
-| Network | Offline by design: the title cannot reach the network | – |
-| Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
-| Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
-| Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent |
-| GPU: menus | Draws, compute and presentation on host D3D12 | Still images flicker with another copy of themselves |
-| GPU: world | Renders in 3D; submissions sent ahead with a relay thread; copies and compares on several threads; pipelines built by worker threads, kept on disk and started early on the next run | ~80-100 ms of GPU work a frame, but ~300 ms copying title memory to and from the card; ray-traced bounce light and shadows (shadowed areas and skin are dark) |
-| Shaders | Console GPU code recompiled to DXIL, cached on disk by translator version (rebuilds keep the cache) and pre-compilable offline (26,599 shaders, ~26,260 translate) | About 14 used in gameplay still fail: descriptors read as data, some wave64 forms, half interpolations |
-| Textures | Console tiled layouts and detiling; optional top-level skip so 8 GB cards hold the title's textures | Untextured objects when VRAM is full without the skip |
-| Series S mode | Two planes composed into one image | The world: use the Series X profile |
-
-## Getting started
-
-Requirements: Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with
-shader model 6.6 (and mesh shaders for the world), Rust (pinned in
-`rust-toolchain.toml`).
-
-The title also needs several GiB of available Windows commit at startup.
-Check **Committed** under **Task Manager → Performance → Memory**. If
-`crashes.log` reports Windows error 1455, close other applications or increase
-the Windows paging file size, then retry.
-
-```
-cargo xtask install-hooks                # asset-policy check on every commit
-copy victory.example.toml victory.toml   # then set your paths (outside the repo)
-cargo test --workspace                   # needs no game data
-cargo run -p victory -- config           # check your paths
-```
-
-Pre-compile the shaders once (with the game closed; again only when the
-translator changes):
-
-```
-set VICTORY_WARM_CACHE=1
-set VICTORY_HOST_MAX_WAVE=32             # NVIDIA; 64 on a card with 64-lane waves
-set VICTORY_SHADER_LOOP_LIMIT=1024       # the same value the runs use
-target\release\victory.exe translate --jobs 10
-```
-
-Run the title (our settings for an 8 GB NVIDIA card):
-
-```
-cargo build --release -p victory
-set VICTORY_DISPLAY_MODE=1920x1080
-set VICTORY_RELAY=2
-set VICTORY_WIDE_BACK=1
-set VICTORY_WIDE_REFRESH=1
-set VICTORY_WIDE_MERGE=1
-set VICTORY_CARD_REHASH_RUNS=1
-set VICTORY_JOIN_COPIES=1
-set VICTORY_PIPELINE_WAIT_MS=50
-set VICTORY_PIPELINE_PRIORITY=normal
-set VICTORY_SHADER_LOOP_LIMIT=1024
-set VICTORY_TEXTURE_SKIP_MIPS=1
-set VICTORY_PRESENT_PLANE=0
-target\release\victory.exe run <game dir>\<the title's exe> --execute --console series-x
-```
-
-The window caption shows the framerate. Saves, settings and `crashes.log`
-are kept under the data folder (default `%LOCALAPPDATA%\victory\data`), derived
-data under the cache folder.
-
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
-
-| Keys | Pad |
-| --- | --- |
-| W A S D / I J K L | left / right stick |
-| arrows | D-pad |
-| Enter, Backspace, X, Y | A, B, X, Y |
-| Q / E, Z / C | shoulders, triggers |
-| F / H | stick clicks |
-| Esc, Tab | Menu, View |
-
-## Commands
-
-```
-victory inspect <exe|dll> [--imports] [--exports]
-victory census [paths...] [--missing] [--strict]
-victory lib-exports <import.lib> [--list]
-victory shader-info [paths...] [--verbose] [--disasm]
-victory translate [paths...] [--validate] [--pipelines] [--list] [--jobs N]
-victory run <exe> [--execute] [--unimplemented trap|zero] [--strict]
-            [--console series-x|series-s] [-- <title arguments>]
-victory config
-```
-
-Logging: `VICTORY_LOG=victory_loader=trace,info` (a release build logs
-info and above).
-
-## Settings added by this fork
-
-| Variable | Effect |
-| --- | --- |
-| `VICTORY_TEXTURE_SKIP_MIPS=1` | big block-compressed textures get no memory for their top level (about 4x less each; needs tiled resources tier 2) |
-| `VICTORY_WARM_CACHE=1` | with `translate`: fills the runtime shader cache instead of reporting |
-| `VICTORY_SHADER_KEY_EXE=1` | key the shader cache on the executable again (every rebuild re-translates) |
-| `VICTORY_PIPELINE_WORKERS=<n>` | pipeline builder threads (default half the logical processors, 2-8) |
-| `VICTORY_PIPELINE_PRIORITY=normal` | builders at normal priority (below normal, a busy title starves them) |
-| `VICTORY_RGB9E5_AS_R11=1` | name R9G9B9E5 as R11G11B10 (Series S render targets on NVIDIA; breaks the title's packed light) |
-| `VICTORY_PRESENT_PLANE=<n>` | show plane `n` alone; unset, two planes are composed (Series S) |
-| `VICTORY_SKIN_FILL=0` | don't fill skin's probe inputs (radiance atlas, 13-layer volume) with the ambient light before skin draws |
-| `VICTORY_SKIN_LAYERS=first\|all\|off` | which layers of skin's probe volume get the light (`all` lights NPC faces) |
-| `VICTORY_SKIN_WIDE=1` | also fill for `SKIN`-named materials (player skin; makes them see-through for now) |
-| `VICTORY_SKIN_AT_DRAW=0` | fill at the light resolve instead of before the draws (skin stays black: overwritten later) |
-| `VICTORY_GAMMA=<g>` | raise the presented image to 1/g (costs a submission; washes bright scenes) |
-| `VICTORY_LDS_REGION_RACE=1` | LDS read and written in one lane branch taken as two 32-lane waves (shadow and ray-tracing programs on NVIDIA; approximate) |
-| `VICTORY_BALLOT_OWN=1` | experimental: ballots and wave reductions in lane branches use each 32-lane half's own lanes (cascade shadows and water translate, but shadows come out striped) |
-| `VICTORY_LDS_BOUNDS=0` | turn off the console's LDS bounds rule (on by default) |
-| `VICTORY_PSO_DUMP=<dir>` | save the blocks of the unimplemented pipeline calls 0x1c8/0x218 (diagnostics) |
-
-## Debugging
-
-A release build has no debugging aids. Build them in with
-
-```powershell
-cargo build --profile diag -p victory --features diagnostics   # target\diag\victory.exe
-```
-
-| Variable | Effect |
-|----------|--------|
-| `VICTORY_LOG=<target>=debug,...` | debug and trace output |
-| `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
-| `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
-| `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
-| `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
-| `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |
-| `VICTORY_D3D12_DEBUG=1` | host debug layer |
-| `VICTORY_D3D12_GBV=1` | with the above, GPU-based validation (bad descriptor use reported, not faulted; slow) |
-| `VICTORY_D3D12_DRED=1` | on a GPU failure, the allocation hit and the commands in flight |
-| `VICTORY_PIPELINE_WAIT_MS=24` | reduce the per-frame wait for background pipeline creation from the default of 500 ms. A draw can be omitted until its pipeline is ready |
-| `VICTORY_SKIP_PIPELINES=<hash>,...` | omit draws and dispatches, including indirect ones, whose pipeline contains a listed 16-digit shader hash |
-| `VICTORY_GPU_TIMING=1` | with the above, each list of a submission run and timed on its own; slow lists logged with their slowest commands |
-| `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
-| `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
-| `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
-| `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |
-
-Every build appends crashes and host GPU failures to `crashes.log` in the
-title's data folder.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors: the
+  loader, runtime services, Direct3D 12 back end and shader recompiler.
+- **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by trustno1-coder
+  and contributors: the base of `one`, including hardware RT, the preload and its window,
+  and DLSS.
+- **[Yorivel](https://github.com/Yorivel/VIctory-NVIDIA/tree/native-rt-wip)**: native DXR
+  ray tracing (structures, ray-query traversal, SNORM16 vertices, back-face culling).
+- **[fxceless/victory-gta6](https://github.com/fxceless/victory-gta6)** by fxceless:
+  console ray tracing on by default, water light, builder fixes.
+- **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab, and the
+  forks its README names: avatarmanz, codec-d/cool_fox, DexNom, Belobug, Zettrox, VItoriaBr.
+- NVIDIA Streamline, DLSS and Reflex belong to NVIDIA and are loaded at run time from a
+  folder you supply. FSR belongs to AMD.
+- Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). The one file that is not covered is
+named in [docs/asset-policy.md](docs/asset-policy.md).

@@ -16,6 +16,8 @@
 //! operand's whole possible range: from the encoded register up to the
 //! program's VGPR count, all read (and all written, for a destination).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ShaderError;
 use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 
@@ -27,8 +29,13 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 pub enum Reg {
     S(u8),
     Scc,
-    V(u8),
+    /// VGPRs 0-255 by machine words, past those through a rewrite's VGPR base
+    /// (`gfx10::Instruction::vgpr_base`), up to [`MAX_VGPRS`].
+    V(u16),
 }
+
+/// The VGPRs the IR can name.
+pub const MAX_VGPRS: u16 = 512;
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
@@ -106,6 +113,9 @@ pub struct Inst {
     pub reads: Vec<(Reg, Value)>,
     /// Every register dword written, with the value it receives.
     pub writes: Vec<(Reg, Value)>,
+    /// Local, native ray tracing: this is no console instruction but a step
+    /// of a host ray query in place of a traversal loop ([`crate::traversal`]).
+    pub native: Option<Box<crate::traversal::Native>>,
 }
 
 impl Inst {
@@ -129,6 +139,15 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`)
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -150,7 +169,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &leaders, wave64, lanes, vgprs);
+    let parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -180,11 +199,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
         // codes may be ones the machine word cannot hold.
         if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
-            && let Fields::Sop {
-                dst: Some(Operand::Scalar { code: to, .. }),
-                src,
-                ..
-            } = &mut fields
+            && let Fields::Sop { dst: Some(Operand::Scalar { code: to, .. }), src, .. } = &mut fields
             && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
         {
             (*to, *from) = (parked[k].1, parked[k].2);
@@ -225,6 +240,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 fields,
                 reads: unset(reads),
                 writes: unset(writes),
+                native: None,
             });
         }
     }
@@ -256,28 +272,30 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// is left of a cross-lane operation, which a console wave run as two host
 /// waves could not do where not every lane runs (the lane may be in the other
 /// wave, or not running).
+/// A VGPR of other uses is such a store too from its first save on, when every
+/// use from there is one of the two forms, in one block, and saves a lane
+/// before it restores it (a register free again after a wave reduction).
 /// A register pair parked in two neighbouring lanes (a lane mask, a 64-bit
 /// address) moves as a pair (`s_mov_b64`) when every save and every restore
 /// of the two lanes come together, so a parked lane mask comes back as the
 /// mask it is; otherwise its halves come back as two scalars.
+///
+/// The compiler reuses a lane once what it held is dead, for a pair first and
+/// a scalar later, say. Where that keeps a pair from being one, each life of a
+/// lane (the saves that reach a restore in common, and those restores) is a
+/// store of its own.
 fn unspill(
     list: &mut [gfx10::Instruction],
+    flows: &[Flow],
     leaders: &[usize],
     wave64: bool,
     lanes: u8,
     vgprs: u16,
 ) -> Vec<(usize, u8, u8)> {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
-    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
+    fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u16, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
-        if v.abs != 0
-            || v.neg != 0
-            || v.opsel != 0
-            || v.clamp
-            || v.omod != 0
-            || v.sdwa.is_some()
-            || v.dpp.is_some()
-        {
+        if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
             return None;
         }
         let lane = |op: &Operand| match *op {
@@ -285,14 +303,10 @@ fn unspill(
             _ => None,
         };
         match (inst.name()?, v.dst?, v.src.as_slice()) {
-            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k])
-                if *code < 105 =>
-            {
+            ("v_writelane_b32", Operand::Vector { reg, .. }, [Operand::Scalar { code, .. }, k]) if *code < 105 => {
                 Some((true, reg, *code, lane(k)?))
             }
-            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k])
-                if code < 105 =>
-            {
+            ("v_readlane_b32", Operand::Scalar { code, .. }, [Operand::Vector { reg, .. }, k]) if code < 105 => {
                 Some((false, *reg, code, lane(k)?))
             }
             _ => None,
@@ -300,16 +314,14 @@ fn unspill(
     }
     // VGPRs used by parking alone, the scalar codes the program uses, and
     // per instruction the scalar codes it writes.
-    let mut stores = [false; 256];
-    let mut other = [false; 256];
-    let mut used = [false; 128];
-    let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
+    let mut stores = [false; MAX_VGPRS as usize];
+    let mut other: [Option<usize>; MAX_VGPRS as usize] = [None; MAX_VGPRS as usize]; // the last such use
+    let mut used = [false; 256];
+    let mut parks: Vec<Option<(bool, u16, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
-        let Some(name) = inst.name() else {
-            return Vec::new();
-        };
+        let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
@@ -341,7 +353,7 @@ fn unspill(
                 match reg {
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
-                    Reg::V(r) => other[usize::from(r)] = true,
+                    Reg::V(r) => other[usize::from(r)] = Some(parks.len()),
                     Reg::Scc => {}
                 }
             }
@@ -350,16 +362,33 @@ fn unspill(
         written.push(codes);
         read.push(from);
     }
-    for (i, park) in parks.iter_mut().enumerate() {
-        if park.is_some_and(|p| other[usize::from(p.1)]) {
-            *park = None;
+    let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
+    for reg in 0..MAX_VGPRS as usize {
+        let Some(last) = other[reg] else { continue };
+        let of = |p: &Option<(bool, u16, u8, u32)>| p.filter(|p| usize::from(p.1) == reg);
+        let first = parks.iter().position(|p| of(p).is_some_and(|p| p.0));
+        let late = first.is_some_and(|first| {
+            let end = parks.iter().rposition(|p| of(p).is_some()).unwrap_or(first);
+            let mut saved = Vec::new();
+            last < first
+                && !(first + 1..=end).any(leader)
+                && parks[first..=end].iter().filter_map(of).all(|(save, _, _, lane)| {
+                    if save {
+                        saved.push(lane);
+                    }
+                    saved.contains(&lane)
+                })
+        });
+        let from = if late { first.unwrap_or(0) } else { parks.len() };
+        for park in &mut parks[..from] {
+            if of(park).is_some() {
+                *park = None;
+            }
         }
-        let _ = i;
     }
     if parks.iter().all(Option::is_none) {
         return Vec::new();
     }
-    let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
     // Lane pairs (register, lower lane) that always move together: each
     // save of the lower lane is followed, in the same block and before its
     // register changes, by the save of the next register into the next
@@ -369,9 +398,6 @@ fn unspill(
     // compiler puts loads and constants between the two: five instructions later
     // in the ped mesh programs). Only wave64 programs have pairs: a wave32 mask
     // is one dword, and a pair move of it with its neighbour would hide it.
-    let mut slots: Vec<(u8, u32)> = parks.iter().flatten().map(|p| (p.1, p.3)).collect();
-    slots.sort_unstable();
-    slots.dedup();
     // instruction -> the instruction that completes its pair
     let partner = |i: usize| -> Option<usize> {
         let (save, reg, code, lane) = parks[i]?;
@@ -412,105 +438,186 @@ fn unspill(
             None
         }
     };
-    let mut pairs: Vec<(u8, u32)> = Vec::new();
-    for &(reg, lane) in &slots {
-        if !wave64
-            || pairs.iter().any(|&(r, l)| r == reg && l + 1 == lane)
-            || !slots.contains(&(reg, lane + 1))
-        {
-            continue;
+    // The store each parking instruction uses, and what the stores are lanes
+    // of: one per (VGPR, lane), or (`split`) one per life of it.
+    let stores_of = |split: bool| -> (Vec<usize>, Vec<(u16, u32)>) {
+        let slot = |i: usize| parks[i].map(|p| (p.1, p.3));
+        // Instructions of one store, by the first of them.
+        let mut first: Vec<usize> = (0..list.len()).collect();
+        if split {
+            fn root(first: &mut [usize], mut i: usize) -> usize {
+                while first[i] != i {
+                    first[i] = first[first[i]];
+                    i = first[i];
+                }
+                i
+            }
+            let at = |offset: usize| list.partition_point(|i| i.offset < offset);
+            for save in (0..list.len()).filter(|&i| parks[i].is_some_and(|p| p.0)) {
+                let mut seen = HashSet::new();
+                let mut work = vec![save + 1];
+                while let Some(from) = work.pop() {
+                    for i in from..list.len() {
+                        if slot(i).is_some() && slot(i) == slot(save) {
+                            if parks[i].is_some_and(|p| p.0) {
+                                break;
+                            }
+                            let (a, b) = (root(&mut first, save), root(&mut first, i));
+                            first[a.max(b)] = a.min(b);
+                        }
+                        let mut go = |to: usize| {
+                            if seen.insert(to) {
+                                work.push(to);
+                            }
+                        };
+                        match flows[i] {
+                            Flow::Next if i + 1 < list.len() && leader(i + 1) => go(i + 1),
+                            Flow::Next => continue,
+                            Flow::Stop => {}
+                            Flow::Jump(t) => go(at(t)),
+                            Flow::Branch(t) => {
+                                go(at(t));
+                                go(i + 1);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            for i in 0..list.len() {
+                first[i] = root(&mut first, i);
+            }
+        } else {
+            let mut of: HashMap<(u16, u32), usize> = HashMap::new();
+            for i in 0..list.len() {
+                if let Some(s) = slot(i) {
+                    first[i] = *of.entry(s).or_insert(i);
+                }
+            }
         }
-        let lower: Vec<usize> = (0..list.len())
-            .filter(|&i| parks[i].is_some_and(|p| (p.1, p.3) == (reg, lane)))
+        let mut stores: Vec<((u16, u32), usize)> = (0..list.len())
+            .filter(|&i| first[i] == i)
+            .filter_map(|i| Some((slot(i)?, i)))
             .collect();
-        let upper = parks
-            .iter()
-            .flatten()
-            .filter(|p| (p.1, p.3) == (reg, lane + 1))
-            .count();
-        let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
-        let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        if partners.iter().all(Option::is_some)
-            && distinct.len() == lower.len()
-            && upper == lower.len()
-        {
-            pairs.push((reg, lane));
+        stores.sort_unstable();
+        let number = |i: usize| stores.iter().position(|s| s.1 == first[i]);
+        let of = (0..list.len())
+            .map(|i| parks[i].and_then(|_| number(i)).unwrap_or(usize::MAX))
+            .collect();
+        (of, stores.into_iter().map(|s| s.0).collect())
+    };
+    // The stores that move as pairs (lower, upper) and every store's code;
+    // none if the spare codes do not suffice.
+    let plan = |split: bool| -> Option<(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)> {
+        let (mut of, stores) = stores_of(split);
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (n, &(reg, lane)) in stores.iter().enumerate() {
+            if !wave64 || pairs.iter().any(|&(_, upper)| upper == n) {
+                continue;
+            }
+            let lower: Vec<usize> = (0..list.len()).filter(|&i| of[i] == n).collect();
+            let partners: Vec<Option<usize>> = lower.iter().map(|&i| partner(i)).collect();
+            let mut distinct: Vec<usize> = partners.iter().flatten().copied().collect();
+            distinct.sort_unstable();
+            distinct.dedup();
+            let Some(upper) = distinct.first().map(|&j| of[j]) else {
+                continue;
+            };
+            if stores[upper] == (reg, lane + 1)
+                && partners.iter().all(Option::is_some)
+                && distinct.len() == lower.len()
+                && distinct.iter().all(|&j| of[j] == upper)
+                && of.iter().filter(|&&o| o == upper).count() == lower.len()
+            {
+                pairs.push((n, upper));
+            }
         }
-    }
-    // Codes for the parked scalars: the trap temporaries (108..=123), then
-    // user SGPRs the program never names, from the top, then the codes past
-    // the machine's (`PARKED`..=254; 255 stays unused so that the code after a
-    // parked one always exists). A material resolve program parks up to 63
-    // scalars and leaves about 20 machine codes unused.
-    let past = usize::from(PARKED);
-    let mut free = [false; 256];
-    for c in (0..105).chain(108..=123) {
-        free[c] = !used[c];
-    }
-    free[past..255].fill(true);
-    let mut codes: Vec<((u8, u32), u8)> = Vec::new();
-    for &(reg, lane) in &pairs {
-        let at = (108..123)
-            .chain((0..104).rev())
-            .chain(past..254)
-            .find(|&c| free[c] && free[c + 1]);
-        // Not enough spare codes: leave the program as it is.
-        let Some(c) = at else { return Vec::new() };
-        (free[c], free[c + 1]) = (false, false);
-        codes.push(((reg, lane), c as u8));
-        codes.push(((reg, lane + 1), c as u8 + 1));
-    }
-    for &slot in &slots {
-        if codes.iter().any(|c| c.0 == slot) {
-            continue;
-        }
-        let Some(c) = (108..=123)
-            .chain((0..105).rev())
-            .chain(past..255)
-            .find(|&c| free[c])
-        else {
-            return Vec::new();
+        // Lives of one lane that move alike share a code, as they share the lane.
+        let role = |n: usize| {
+            let (lower, upper) = (pairs.iter().any(|p| p.0 == n), pairs.iter().any(|p| p.1 == n));
+            (stores[n], u8::from(lower) + 2 * u8::from(upper))
         };
-        free[c] = false;
-        codes.push((slot, c as u8));
+        let mut shared: Vec<_> = (0..stores.len()).map(role).collect();
+        let place: Vec<usize> = {
+            let all = shared.clone();
+            shared.sort_unstable();
+            shared.dedup();
+            all.iter().filter_map(|r| shared.binary_search(r).ok()).collect()
+        };
+        for o in of.iter_mut().filter(|o| **o != usize::MAX) {
+            *o = place[*o];
+        }
+        for p in &mut pairs {
+            *p = (place[p.0], place[p.1]);
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        // Codes for the parked scalars: the trap temporaries (108..=123), then
+        // user SGPRs the program never names, from the top, then the codes past
+        // the machine's (`PARKED`..=254; 255 stays unused so that the code after a
+        // parked one always exists). A material resolve program parks up to 63
+        // scalars and leaves about 20 machine codes unused.
+        let past = usize::from(PARKED);
+        let mut free = [false; 256];
+        for c in (0..105).chain(108..=123) {
+            free[c] = !used[c];
+        }
+        free[past..255].fill(true);
+        let mut codes: Vec<Option<u8>> = vec![None; shared.len()];
+        for &(lower, upper) in &pairs {
+            let at = (108..123).chain((0..104).rev()).chain(past..254).find(|&c| free[c] && free[c + 1]);
+            // Not enough spare codes: leave the program as it is.
+            let c = at?;
+            (free[c], free[c + 1]) = (false, false);
+            codes[lower] = Some(c as u8);
+            codes[upper] = Some(c as u8 + 1);
+        }
+        for code in codes.iter_mut().filter(|c| c.is_none()) {
+            let c = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c])?;
+            free[c] = false;
+            *code = Some(c as u8);
+        }
+        Some((of, pairs, codes.into_iter().flatten().collect()))
+    };
+    let Some(mut chosen) = plan(false) else { return Vec::new() };
+    let lonely = |(of, pairs, _): &(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)| {
+        (0..list.len()).any(|i| {
+            parks[i].is_some_and(|p| p.0)
+                && partner(i).is_some()
+                && !pairs.iter().any(|&(lower, upper)| of[i] == lower || of[i] == upper)
+        })
+    };
+    if wave64
+        && lonely(&chosen)
+        && let Some(split) = plan(true)
+        && split.1.len() > chosen.1.len()
+    {
+        chosen = split;
     }
-    let code_of = |reg: u8, lane: u32| codes.iter().find(|c| c.0 == (reg, lane)).map(|c| c.1);
+    let (store, pairs, codes) = chosen;
     let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
-        list[i] = gfx10::Instruction {
-            offset: list[i].offset,
-            encoding,
-            opcode,
-            words: vec![word],
-        };
+        list[i] = gfx10::Instruction::new(list[i].offset, encoding, opcode, vec![word]);
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
     // from `PARKED` up does not fit the word: s0 stands in for it there.
     let field = |code: u8| if code < PARKED { u32::from(code) } else { 0 };
-    let mov = |wide: bool, dst: u8, src: u8| {
-        0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src)
-    };
+    let mov = |wide: bool, dst: u8, src: u8| 0xBE80_0000 | field(dst) << 16 | (3 + u32::from(wide)) << 8 | field(src);
     const NOP: u32 = 0xBF80_0000;
     let mut edits: Vec<(usize, Option<(bool, u8, u8)>)> = Vec::new();
     for i in 0..list.len() {
-        let Some((save, reg, code, lane)) = parks[i] else {
+        let Some((save, _, code, _)) = parks[i] else {
             continue;
         };
-        let Some(slot) = code_of(reg, lane) else {
-            return Vec::new();
-        };
-        if pairs.contains(&(reg, lane)) {
-            let Some(j) = partner(i) else {
-                return Vec::new();
-            };
+        let slot = codes[store[i]];
+        if pairs.iter().any(|p| p.0 == store[i]) {
+            let Some(j) = partner(i) else { return Vec::new() };
             // A save moves the pair where its second half is saved; a
             // restore where its first half is restored.
             let (at, gone) = if save { (j, i) } else { (i, j) };
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
             edits.push((at, Some((true, dst, src))));
             edits.push((gone, None));
-        } else if lane > 0 && pairs.contains(&(reg, lane - 1)) {
+        } else if pairs.iter().any(|p| p.1 == store[i]) {
             // the upper half of a pair: moved with the lower
         } else {
             let (dst, src) = if save { (slot, code) } else { (code, slot) };
@@ -521,13 +628,7 @@ fn unspill(
     for (i, edit) in edits {
         match edit {
             Some((wide, dst, src)) => {
-                put(
-                    list,
-                    i,
-                    gfx10::Encoding::Sop1,
-                    3 + u16::from(wide),
-                    mov(wide, dst, src),
-                );
+                put(list, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
                 moves.push((i, dst, src));
             }
             None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
@@ -638,6 +739,120 @@ pub(crate) fn thread_edges(
     Ok(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// One console instruction of one dword (`word`), as if at `offset`, with
+/// its registers unnamed until a [`rename`] (local, native ray tracing).
+pub(crate) fn single(word: u32, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, ShaderError> {
+    // (with an s_endpgm after it, for a branch's target)
+    let code: Vec<u8> = [word, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut machine = gfx10::decode(&code)?.into_iter().next().ok_or(ShaderError::Malformed("no instruction"))?;
+    machine.offset = offset;
+    let name = machine.name().ok_or(ShaderError::Malformed("an unknown opcode"))?;
+    let fields = machine.fields(wave64);
+    let (reads, writes) = effects(&machine, &fields, name, 1 + u8::from(wave64), vgprs)?.unwrap_or_default();
+    let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
+    Ok(Inst { machine, fields, reads: unset(reads), writes: unset(writes), native: None })
+}
+
+/// `p` with a block of `insts` in front of the loop at `header` (local,
+/// native ray tracing): the loop's entries from `entries` go to it, and it
+/// branches on its last instruction (`s_cbranch_scc1`) to `taken`, or else
+/// into the loop. Registers are named again.
+pub(crate) fn enter_through(
+    p: &Program,
+    header: usize,
+    entries: &[usize],
+    insts: Vec<Inst>,
+    taken: usize,
+) -> Result<Program, ShaderError> {
+    let front = Block {
+        offset: p.blocks[header].offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts,
+        exit: Exit::Branch { taken, not_taken: header },
+    };
+    splice(p, header, entries, p.blocks.len(), vec![front])
+}
+
+/// `p` with the blocks `new` after its own (the first of them is block
+/// `p.blocks.len()`), and the edges from `entries` to `header` going to block
+/// `front` instead (local, native ray tracing). Registers are named again.
+pub(crate) fn splice(
+    p: &Program,
+    header: usize,
+    entries: &[usize],
+    front: usize,
+    new: Vec<Block>,
+) -> Result<Program, ShaderError> {
+    let mut blocks = p.blocks.clone();
+    for &q in entries {
+        match &mut blocks[q].exit {
+            Exit::Jump(t) if *t == header => *t = front,
+            Exit::Branch { taken, not_taken } => {
+                if *taken == header {
+                    *taken = front;
+                }
+                if *not_taken == header {
+                    *not_taken = front;
+                }
+            }
+            _ => return Err(ShaderError::Malformed("a loop entry that does not enter it")),
+        }
+    }
+    blocks.extend(new);
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    prune(&mut blocks);
+    link(&mut blocks);
+    split_irreducible(&mut blocks)?;
+    Ok(rename(blocks, p.wave64, p.vgprs))
+}
+
+/// `p` with the loop at `header` entered from `entries` through a block of
+/// `insts` that goes on to `to` instead (local, native ray tracing, without
+/// the console's walk): the loop and what only it reaches are left out.
+pub(crate) fn enter_instead(p: &Program, header: usize, entries: &[usize], insts: Vec<Inst>, to: usize) -> Result<Program, ShaderError> {
+    let front = Block { offset: p.blocks[header].offset, preds: Vec::new(), phis: Vec::new(), insts, exit: Exit::Jump(to) };
+    splice(p, header, entries, p.blocks.len(), vec![front])
+}
+
+/// The blocks no way from the entry reaches left out, the others' exits
+/// renumbered.
+fn prune(blocks: &mut Vec<Block>) {
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = vec![0];
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        stack.extend(blocks[b].exit.successors());
+    }
+    if seen.iter().all(|s| *s) {
+        return;
+    }
+    let mut at = vec![usize::MAX; blocks.len()];
+    let mut n = 0;
+    for (b, s) in seen.iter().enumerate() {
+        if *s {
+            at[b] = n;
+            n += 1;
+        }
+    }
+    let old = std::mem::take(blocks);
+    for (b, mut block) in old.into_iter().enumerate() {
+        if !seen[b] {
+            continue;
+        }
+        block.exit = match block.exit {
+            Exit::Jump(t) => Exit::Jump(at[t]),
+            Exit::Branch { taken, not_taken } => Exit::Branch { taken: at[taken], not_taken: at[not_taken] },
+            e => e,
+        };
+        blocks.push(block);
+    }
+}
+
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
 /// only ends the program (`if (!inBounds) return;`, the outermost branch of
 /// most compute programs) is left out, so the lanes that would have left
@@ -650,10 +865,7 @@ pub(crate) fn thread_edges(
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
-            && p.blocks[b]
-                .insts
-                .iter()
-                .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
     let mut blocks = p.blocks.clone();
     let mut any = false;
@@ -661,12 +873,7 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
         let Exit::Branch { taken, not_taken } = block.exit else {
             continue;
         };
-        if ends(taken)
-            && block
-                .insts
-                .last()
-                .is_some_and(|i| i.name() == "s_cbranch_execz")
-        {
+        if ends(taken) && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             block.insts.pop();
             block.exit = Exit::Jump(not_taken);
             any = true;
@@ -706,10 +913,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
-            && p.blocks[b]
-                .insts
-                .iter()
-                .all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
+            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
     };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -733,11 +937,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for inst in &block.insts {
             if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
                 && inst.reads.len() == inst.writes.len()
-                && inst
-                    .reads
-                    .iter()
-                    .chain(&inst.writes)
-                    .all(|r| matches!(r.0, Reg::S(_)))
+                && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
             {
                 copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
             }
@@ -768,6 +968,204 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             v = c;
         }
         v
+    };
+    // Whether the region a skip of `b` leaves out (`inside`, from `first` to `target`) holds a
+    // loop that never ends once no lane of the wave is left in it. The console never runs the
+    // region so; without the skip the lanes do, and a loop that finds its end in a block
+    // behind an inner `s_cbranch_execz` (the compare's SCC; on the way around that block SCC is
+    // the inner mask operation's "no lane") turns for ever. The lowering's bound on a loop's
+    // turns then ends the program before what follows the region. Such a skip stays: taken
+    // wave-wide ([`crate::emit`]'s `widen`) it is the console's.
+    // Seen in `water_shading:CS_TransmissionVolumetrics_Tiled` (the game, build 1.0.2.1, capture
+    // water4, RTX 4070 SUPER): the skip at 0x2da8 around the loop at 0x2e60, which writes the
+    // slices up to the tile's farthest and compares its counter behind the skip at 0x2e6c. A
+    // tile none of whose lanes took the long path ended at the bound and its 64 pixels got no
+    // output: 59 of 3,364 water tiles in one frame, most along the horizon, other ones each
+    // frame (dark tiles that flicker).
+    // Followed here: what is known with EXEC empty where the region starts (masks saved from
+    // it and narrowed from it are empty, SCC of such a narrowing is clear), along the branches
+    // that decides; a chain of decided branches that comes back to where it was, knowing the
+    // same, never ends. A loop whose way out is not decided so ends as the program's scalars
+    // say, the same with lanes as without, unless the region brings a lane's value into the
+    // scalars (`v_readfirstlane` / `v_readlane`): an inactive lane's old contents may then
+    // keep it turning as far as the watchdog where any other value would have ended it. Only
+    // in such a region does a reachable cycle without a proven exit keep the guard. (Keeping
+    // it around every loop left the 32-lane forms of programs with ordinary loops out: the
+    // player could not swim and boats sank near the player, #1914.)
+    let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
+        use std::collections::{BTreeMap, BTreeSet};
+        // (dwords known to hold no lane, SCC values known)
+        type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
+        // (block, the block come from, what is known on the way in)
+        type State = (usize, usize, Facts);
+        let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
+        let empty_mask = |inst: &Inst, facts: &Facts, low: u8| {
+            let mut dwords = inst.reads.iter().filter(|r| matches!(r.0, Reg::S(c) if c == low || c == low + 1)).peekable();
+            dwords.peek().is_some() && dwords.all(|r| facts.0.contains(&r.1))
+        };
+        let Some(branch) = p.blocks[b].insts.last() else {
+            return false;
+        };
+        let mut facts: Facts = Default::default();
+        facts.0.extend(branch.reads.iter().filter(|r| exec(r)).map(|r| r.1));
+        if facts.0.is_empty() {
+            return false;
+        }
+        // The states after (block, from, facts): one if the block's exit is decided (none if
+        // it leaves the region), else each way on.
+        let step = |(x, from, mut facts): State| -> (bool, Vec<State>) {
+            let block = &p.blocks[x];
+            let at = block.preds.iter().position(|&q| q == from);
+            let merged: Vec<(Value, bool, Option<bool>)> = block
+                .phis
+                .iter()
+                .map(|phi| match at.and_then(|at| phi.args.get(at)) {
+                    Some(a) => (phi.value, facts.0.contains(a), facts.1.get(a).copied()),
+                    None => (phi.value, false, None),
+                })
+                .collect();
+            let set = |facts: &mut Facts, v: Value, empty: bool, scc: Option<bool>| {
+                if empty {
+                    facts.0.insert(v);
+                } else {
+                    facts.0.remove(&v);
+                }
+                match scc {
+                    Some(s) => {
+                        facts.1.insert(v, s);
+                    }
+                    None => {
+                        facts.1.remove(&v);
+                    }
+                }
+            };
+            for (v, empty, scc) in merged {
+                set(&mut facts, v, empty, scc);
+            }
+            for inst in &block.insts {
+                let name = inst.name();
+                let none = empty_mask(inst, &facts, EXEC);
+                let mut empty = vec![false; inst.writes.len()];
+                let mut scc = None;
+                if matches!(name, "s_mov_b32" | "s_mov_b64")
+                    && inst.reads.len() == inst.writes.len()
+                    && inst.reads.iter().chain(&inst.writes).all(|r| matches!(r.0, Reg::S(_)))
+                {
+                    for (e, r) in empty.iter_mut().zip(&inst.reads) {
+                        *e = facts.0.contains(&r.1);
+                    }
+                } else if none && name.contains("saveexec") {
+                    // (the old EXEC is saved; `and` and `andn1` keep lanes of it only)
+                    let narrows = name.starts_with("s_and_saveexec") || name.starts_with("s_andn1_saveexec");
+                    for (e, w) in empty.iter_mut().zip(&inst.writes) {
+                        *e = match w.0 {
+                            Reg::S(_) if exec(w) => narrows,
+                            Reg::S(_) => true,
+                            _ => false,
+                        };
+                    }
+                    scc = narrows.then_some(false);
+                } else if none && name.starts_with("v_cmp") {
+                    // A vector comparison with empty EXEC produces an empty result mask.
+                    empty.fill(true);
+                }
+                for (e, w) in empty.into_iter().zip(&inst.writes) {
+                    set(&mut facts, w.1, e, if w.0 == Reg::Scc { scc } else { None });
+                }
+            }
+            let on = |t: usize, facts: Facts| (t != target && inside[t]).then_some((t, x, facts));
+            match block.exit {
+                Exit::Jump(t) => (true, on(t, facts).into_iter().collect()),
+                Exit::Branch { taken, not_taken } => {
+                    let decided = block.insts.last().and_then(|last| match last.name() {
+                        "s_cbranch_execz" => empty_mask(last, &facts, EXEC).then_some(taken),
+                        "s_cbranch_execnz" => empty_mask(last, &facts, EXEC).then_some(not_taken),
+                        "s_cbranch_vccz" => empty_mask(last, &facts, VCC).then_some(taken),
+                        "s_cbranch_vccnz" => empty_mask(last, &facts, VCC).then_some(not_taken),
+                        name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => last
+                            .read(Reg::Scc)
+                            .and_then(|v| facts.1.get(&v))
+                            .map(|&s| if s == (name == "s_cbranch_scc1") { taken } else { not_taken }),
+                        _ => None,
+                    });
+                    match decided {
+                        Some(t) => (true, on(t, facts).into_iter().collect()),
+                        None => (
+                            false,
+                            on(taken, facts.clone()).into_iter().chain(on(not_taken, facts)).collect(),
+                        ),
+                    }
+                }
+                Exit::End | Exit::Indirect => (false, Vec::new()),
+            }
+        };
+        // A chain of decided branches that comes back to a state it was in.
+        let decided_cycle = |start: State| -> bool {
+            let mut seen: HashSet<State> = HashSet::new();
+            let mut work = vec![start];
+            // (states followed in all; past that the region is taken not to stall)
+            let mut budget = 20_000u32;
+            while let Some(start) = work.pop() {
+                if !seen.insert(start.clone()) {
+                    continue;
+                }
+                let mut chain = vec![start.clone()];
+                let mut at = start;
+                loop {
+                    budget -= 1;
+                    if budget == 0 {
+                        return false;
+                    }
+                    let (decided, next) = step(at);
+                    if !decided {
+                        work.extend(next);
+                        break;
+                    }
+                    let Some(next) = next.into_iter().next() else {
+                        break;
+                    };
+                    if chain.contains(&next) {
+                        return true;
+                    }
+                    if !seen.insert(next.clone()) {
+                        break;
+                    }
+                    chain.push(next.clone());
+                    at = next;
+                }
+            }
+            false
+        };
+        // Any cycle reachable without a proven exit (and past the budget, taken to be one).
+        let any_cycle = |start: State| -> bool {
+            let mut visiting = HashSet::new();
+            let mut finished = HashSet::new();
+            let mut work = vec![(false, start)];
+            let mut budget = 20_000u32;
+            while let Some((leaving, state)) = work.pop() {
+                if leaving {
+                    visiting.remove(&state);
+                    finished.insert(state);
+                    continue;
+                }
+                if finished.contains(&state) {
+                    continue;
+                }
+                if budget == 0 || !visiting.insert(state.clone()) {
+                    return true;
+                }
+                budget -= 1;
+                let (_, next) = step(state.clone());
+                work.push((true, state));
+                work.extend(next.into_iter().map(|s| (false, s)));
+            }
+            false
+        };
+        let reads_lanes = (0..n).filter(|&x| inside[x]).any(|x| {
+            p.blocks[x].insts.iter().any(|i| i.name().starts_with("v_readfirstlane") || i.name().starts_with("v_readlane"))
+        });
+        let start: State = (first, b, facts);
+        decided_cycle(start.clone()) || reads_lanes && any_cycle(start)
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -804,19 +1202,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             if !scalar || deep && !live.contains(&phi.value) {
                 continue;
             }
-            let before: Vec<Value> = join
-                .preds
-                .iter()
-                .zip(&phi.args)
-                .filter(|(q, _)| **q == b)
-                .map(|(_, a)| root(*a))
-                .collect();
-            let within = join
-                .preds
-                .iter()
-                .zip(&phi.args)
-                .filter(|(q, _)| inside[**q])
-                .map(|(_, a)| root(*a));
+            let before: Vec<Value> =
+                join.preds.iter().zip(&phi.args).filter(|(q, _)| **q == b).map(|(_, a)| root(*a)).collect();
+            let within = join.preds.iter().zip(&phi.args).filter(|(q, _)| inside[**q]).map(|(_, a)| root(*a));
             if within.into_iter().any(|a| !before.contains(&a)) {
                 return None;
             }
@@ -827,6 +1215,15 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
         }
+        if stalls(b, target, first, &inside) {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!(
+                    "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
+                    p.blocks[target].offset.min(p.blocks[first].offset)
+                );
+            }
+            return None;
+        }
         Some(inside)
     };
     let mut blocks = p.blocks.clone();
@@ -835,11 +1232,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        if !p.blocks[b]
-            .insts
-            .last()
-            .is_some_and(|i| i.name() == "s_cbranch_execz")
-        {
+        if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
             continue;
         }
         if ends(taken) || skipped(b, taken, not_taken).is_some() {
@@ -862,7 +1255,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
 /// Placeholder before renaming.
 const NONE: Value = Value(u32::MAX);
 /// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+const REGS: usize = 256 + 1 + MAX_VGPRS as usize;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -877,7 +1270,7 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        _ => Reg::V((i - 257) as u16),
     }
 }
 
@@ -891,11 +1284,23 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order. Walks the set's words by
+/// their lowest bit, not every one of the `REGS` places: a set holds a few
+/// registers, and this runs twice a block (slatefield's change,
+/// Marvisak/VIctory#1833: `ir::build` 4.5 % faster on programs of 12,000
+/// and 24,000 instructions). Only [`insert`] sets bits, so none lies past
+/// `REGS`; one there would end the walk.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    let (mut word, mut bits) = (0, set[0]);
+    std::iter::from_fn(move || loop {
+        if bits != 0 {
+            let at = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            return (at < REGS).then(|| reg_at(at));
+        }
+        word += 1;
+        bits = *set.get(word)?;
+    })
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -1277,6 +1682,13 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -1301,10 +1713,12 @@ fn effects(
             reason: "register range out of bounds",
         })
     };
+    // MUBUF cache invalidations take no operands and do not depend on EXEC.
+    let buffer_inv = matches!(name, "buffer_gl0_inv" | "buffer_gl1_inv");
     let vector = !matches!(
         fields,
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
-    );
+    ) && !buffer_inv;
     match fields {
         Fields::Sop { dst, src, .. } => {
             if name.starts_with("s_movrel")
@@ -1391,8 +1805,8 @@ fn effects(
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
             let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
-                Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                Operand::Vector { reg, .. } if reg < vgprs => {
+                    out.extend((reg..vgprs).map(Reg::V));
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -1466,6 +1880,7 @@ fn effects(
                 r.push(Reg::S(M0));
             }
         }
+        Fields::Buffer { .. } if buffer_inv => {}
         Fields::Buffer {
             data,
             addr,
@@ -1631,10 +2046,10 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
             out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
         }
         Operand::Vector { reg, dwords } => {
-            if u16::from(reg) + u16::from(dwords) > 256 {
+            if reg + u16::from(dwords) > MAX_VGPRS {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
+            out.extend((0..dwords).map(|i| Reg::V(reg + u16::from(i))));
         }
         Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
         Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),
@@ -1651,9 +2066,66 @@ mod tests {
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
+    /// [`members`] gives what a test of every place gives, in the same order:
+    /// for no register, every one, and random sets of a few to many.
+    #[test]
+    fn a_live_set_walked_by_its_bits_is_every_place_tested() {
+        let every_place = |set: &RegSet| -> Vec<Reg> {
+            (0..REGS).filter(|&i| set[i / 64] >> (i % 64) & 1 != 0).map(reg_at).collect()
+        };
+        let mut sets = vec![[0u64; REGS.div_ceil(64)]];
+        let mut all = [0u64; REGS.div_ceil(64)];
+        for i in 0..REGS {
+            insert(&mut all, reg_at(i));
+        }
+        sets.push(all);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for count in [1, 2, 3, 7, 40, 300] {
+            for _ in 0..50 {
+                let mut set = [0u64; REGS.div_ceil(64)];
+                for _ in 0..count {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    insert(&mut set, reg_at(seed as usize % REGS));
+                }
+                sets.push(set);
+            }
+        }
+        // The places at the ends of words, and the first and last register.
+        for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
+            let mut set = [0u64; REGS.div_ceil(64)];
+            insert(&mut set, reg_at(i));
+            sets.push(set);
+        }
+        for set in &sets {
+            assert_eq!(members(set).collect::<Vec<_>>(), every_place(set));
+        }
+        assert_eq!(members(&all).count(), REGS);
+    }
+
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// A scalar destination field of 128 or more (a constant's code, not a
+    /// register) is refused or ignored, never an index past the scalar
+    /// codes the parking search keeps (found by fuzzing the translator).
+    #[test]
+    fn scalar_codes_past_the_registers_do_not_panic() {
+        // v_writelane_b32 v1, s0, 0: a program that parks a scalar, so the
+        // parking search runs.
+        const PARK: [u32; 2] = [0xD761_0001, 0x0001_0000];
+        for (words, wave64) in [
+            ([0xD4C5_A8D7, 0x9342_BFA0], true),
+            ([0xD401_53FF, 0x0509_8D04], false),
+            ([0xD4EC_FE8B, 0x1234_5678], false),
+        ] {
+            let words = [&PARK[..], &words[..], &[S_ENDPGM]].concat();
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let _ = build(&code, wave64, 256);
+        }
     }
 
     fn input(p: &Program, reg: Reg) -> Value {
@@ -1679,11 +2151,7 @@ mod tests {
     fn skips(p: &Program) -> usize {
         p.blocks
             .iter()
-            .filter(|b| {
-                b.insts
-                    .last()
-                    .is_some_and(|i| i.name() == "s_cbranch_execz")
-            })
+            .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
     }
 
@@ -1712,6 +2180,41 @@ mod tests {
         let idle = skip(&[SET, USE], &[0xBEFE_0406, 0xBEFE_040C, 0x7E04_0200]);
         assert!(without_skips(&idle, false).is_none());
         assert_eq!(skips(&without_skips(&idle, true).expect("left out")), 0);
+    }
+
+    #[test]
+    fn an_empty_wave_keeps_its_skip_around_a_loop_that_can_reach_the_watchdog() {
+        let vcc = 0x7D88_0000; // v_cmp_gt_u32 vcc, s0, v0
+        let until_any_lane = skip(&[vcc, 0xBF86_FFFE], &[]); // s_cbranch_vccz to the compare
+        let while_any_lane = skip(&[vcc, 0xBF87_FFFE], &[]); // s_cbranch_vccnz to the compare
+        let from_inactive_lane = skip(&[
+            0x7E0C_0500, // v_readfirstlane_b32 s6, v0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            assert!(without_skips(&until_any_lane, deep).is_none());
+            assert!(without_skips(&from_inactive_lane, deep).is_none());
+            // With no active lane the comparison clears VCC, so this body executes once.
+            assert_eq!(skips(&without_skips(&while_any_lane, deep).expect("safe to enter")), 0);
+        }
+    }
+
+    /// A loop whose way out depends only on the program's scalars ends the same with no lane
+    /// as with lanes: its skip is left out as before #888, so the 32-lane forms of the
+    /// programs with ordinary loops stay (#1914: the player could not swim, boats sank).
+    #[test]
+    fn a_scalar_counted_loop_behind_a_skip_does_not_keep_it() {
+        let counted = skip(&[
+            0xBE86_0380, // s_mov_b32 s6, 0
+            0x8106_8106, // s_add_i32 s6, s6, 1
+            0xBF03_0006, // s_cmp_ge_i32 s6, s0
+            0xBF84_FFFD, // s_cbranch_scc0 to the increment
+        ], &[]);
+        for deep in [false, true] {
+            assert_eq!(skips(&without_skips(&counted, deep).expect("a counted loop ends")), 0);
+        }
     }
 
     #[test]
@@ -1878,7 +2381,7 @@ mod tests {
         let [movreld, movrels, _] = &p.blocks[0].insts[..] else {
             panic!()
         };
-        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u8> {
+        let vgprs = |regs: &[(Reg, Value)]| -> Vec<u16> {
             regs.iter()
                 .filter_map(|r| match r.0 {
                     Reg::V(v) => Some(v),
@@ -2094,5 +2597,97 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+
+    #[test]
+    fn buffer_cache_invalidations_have_no_register_effects() {
+        // Exact GFX10 MUBUF encodings from LLVM's gfx10_mubuf.txt:
+        // buffer_gl0_inv (0x071), buffer_gl1_inv (0x072), and SMEM s_gl1_inv
+        // (0x01f) for parity. Hardware ignores every operand field and EXEC.
+        let cases = [
+            ([0xE1C4_0000, 0x0000_0000, S_ENDPGM], "buffer_gl0_inv"),
+            ([0xE1C8_0000, 0x0000_0000, S_ENDPGM], "buffer_gl1_inv"),
+            ([0xF47C_0000, 0x0000_0000, S_ENDPGM], "s_gl1_inv"),
+        ];
+        for wave64 in [false, true] {
+            for (words, expected) in cases {
+                let p = build_words(&words, wave64);
+                let [inv, end] = &p.blocks[0].insts[..] else {
+                    panic!("{expected} (wave64={wave64}): {:?}", p.blocks[0].insts);
+                };
+                assert_eq!(inv.name(), expected);
+                assert_eq!(end.name(), "s_endpgm");
+                assert!(
+                    inv.reads.is_empty(),
+                    "{expected} (wave64={wave64}) must not read registers: {:?}",
+                    inv.reads
+                );
+                assert!(
+                    inv.writes.is_empty(),
+                    "{expected} (wave64={wave64}) must not write registers: {:?}",
+                    inv.writes
+                );
+                assert!(
+                    p.inputs.is_empty(),
+                    "{expected} (wave64={wave64}) must not fabricate program inputs: {:?}",
+                    p.inputs
+                );
+            }
+        }
+
+        // Negative control: a real MUBUF load still reads rsrc, soffset, old
+        // vdata (for disabled lanes), and EXEC, and writes vdata.
+        let load = build_words(&[0xE030_0000, 0x0302_0500, S_ENDPGM], false);
+        let inst = &load.blocks[0].insts[0];
+        assert_eq!(inst.name(), "buffer_load_dword");
+        assert!(inst.write(Reg::V(5)).is_some());
+        for reg in [
+            Reg::S(8),
+            Reg::S(9),
+            Reg::S(10),
+            Reg::S(11),
+            Reg::S(3),
+            Reg::V(5),
+            Reg::S(EXEC),
+        ] {
+            assert!(
+                inst.read(reg).is_some(),
+                "buffer_load_dword must still read {reg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn buffer_cache_invalidations_do_not_create_phantom_phis() {
+        // Writing s0..s3 and EXEC on one side of a branch before
+        // buffer_gl0_inv / buffer_gl1_inv must not keep them live or force
+        // phantom SSA PHIs at the merge block.
+        let code = [
+            0xBF06_8004, // 0:  s_cmp_eq_u32 s4, 0
+            0xBF85_0005, // 4:  s_cbranch_scc1 -> 28
+            0xBE80_0381, // 8:  s_mov_b32 s0, 1
+            0xBE81_0382, // 12: s_mov_b32 s1, 2
+            0xBE82_0383, // 16: s_mov_b32 s2, 3
+            0xBE83_0384, // 20: s_mov_b32 s3, 4
+            0xBEFE_0380, // 24: s_mov_b32 exec_lo, 0
+            0xE1C4_0000, // 28: buffer_gl0_inv
+            0x0000_0000,
+            0xE1C8_0000, // 36: buffer_gl1_inv
+            0x0000_0000,
+            S_ENDPGM, // 44: s_endpgm
+        ];
+        for wave64 in [false, true] {
+            let p = build_words(&code, wave64);
+            let merge = p.blocks.last().unwrap();
+            assert_eq!(merge.insts[0].name(), "buffer_gl0_inv");
+            assert_eq!(merge.insts[1].name(), "buffer_gl1_inv");
+            assert!(
+                merge.phis.is_empty(),
+                "wave64={wave64}: phantom PHIs at merge: {:?}",
+                merge.phis
+            );
+            let input_regs: Vec<Reg> = p.inputs.iter().map(|&(r, _)| r).collect();
+            assert_eq!(input_regs, [Reg::S(4)], "wave64={wave64}");
+        }
     }
 }
