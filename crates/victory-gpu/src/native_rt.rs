@@ -563,7 +563,7 @@ fn sample_instances(state: &mut State, device: &ID3D12Device5, list: &ID3D12Grap
         let n = t.get_or_insert_with(HashMap::new).entry(dest).or_default();
         *n += 1;
         // (the first few, then every 300th)
-        if *n > 3 && *n % 300 != 0 {
+        if *n > 3 && !(*n).is_multiple_of(300) {
             return;
         }
     }
@@ -951,9 +951,9 @@ fn as_read(g: &Geometry) -> Geometry {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let seen = seen.get_or_insert_with(HashMap::new);
         *seen.entry((g.vertex_format, g.vertex_stride)).or_default() += 1;
-        if TOLD.fetch_add(1, Relaxed) % 20000 == 0 {
+        if TOLD.fetch_add(1, Relaxed).is_multiple_of(20000) {
             let mut all: Vec<_> = seen.iter().map(|(k, v)| (*k, *v)).collect();
-            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.sort_by_key(|x| std::cmp::Reverse(x.1));
             tracing::info!("native builds: geometries by (vertex format, stride) as the title gives them: {all:?}");
         }
     }
@@ -1345,7 +1345,7 @@ fn record(host: &HostList, builds: &[Build]) -> bool {
                             *by_mask.entry(*m).or_insert(0) += 1;
                         }
                         let mut by_mask: Vec<(u8, usize)> = by_mask.into_iter().collect();
-                        by_mask.sort_by(|a, b| b.1.cmp(&a.1));
+                        by_mask.sort_by_key(|x| std::cmp::Reverse(x.1));
                         let f = |c: &[u8], k: usize| f32::from_le_bytes(c[4 * k..4 * k + 4].try_into().unwrap_or_default());
                         let mut odd = 0;
                         let mut far = 0;

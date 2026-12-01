@@ -1071,11 +1071,22 @@ mod tests {
             "VICTORY_HW_RT",
             // Keyed only when 0 and hardware ray tracing is on (no loop lifted).
             "VICTORY_HW_RT_LIFT",
+            // In `host_settings` through `host_rdna` on NVIDIA hosts.
+            "VICTORY_HOST_FLOAT",
+            // Native ray tracing: in `traversal::translation_key` (the mode, the
+            // flags and which regions are skipped), for the programs it replaces.
+            "VICTORY_RT_NATIVE_TRACE",
+            "VICTORY_RT_NATIVE_FLAGS",
+            "VICTORY_RT_NATIVE_SKIP",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,
         // and its tests'.
         const NOT_TRANSLATION: &[&str] = &[
+            // Native ray tracing's tool output: what it replaced, and where to.
+            "VICTORY_TRAVERSAL_DETAIL",
+            "VICTORY_TRAVERSAL_DIR",
+            "VICTORY_TRAVERSAL_OUT",
             "VICTORY_WAVE_WHY",
             "VICTORY_HW_RT_WHY",
             "VICTORY_KNOWN_SHADERS",
