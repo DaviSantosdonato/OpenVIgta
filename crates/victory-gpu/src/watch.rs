@@ -4066,6 +4066,13 @@ pub(crate) fn changes() -> u64 {
     CHANGES.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Changes of mapping begun so far, in the whole process (for tests that
+/// must know whether another thread remapped beside theirs).
+#[doc(hidden)]
+pub fn title_memory_changes() -> u64 {
+    changes()
+}
+
 /// `f` failed to read or write title memory, at some time since [`changes`]
 /// said `since`. If the runtime changed a mapping in that time, the pages
 /// may have been away for that moment only ([`MAPPING`]): again, when the
