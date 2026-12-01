@@ -69,27 +69,48 @@ fn bucket(run: u32) -> usize {
     }
 }
 
+/// Per place in our code that records barriers: calls, global UAV, per-resource UAV,
+/// transitions, aliasing. Which of them are the title's and which the layer's own.
+static SITES: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, u32), [u64; 5]>>> =
+    std::sync::Mutex::new(None);
+
 /// Records `barriers` on `list`, counted by kind when the statistics are on.
 ///
 /// # Safety
 /// As `ID3D12GraphicsCommandList::ResourceBarrier`.
+#[track_caller]
 pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESOURCE_BARRIER]) {
     if on() {
         add(CALLS, 1);
+        let mut here = [1u64, 0, 0, 0, 0];
         for b in barriers {
             match b.Type {
-                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => add(TRANSITION, 1),
-                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => add(ALIASING, 1),
+                D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                    add(TRANSITION, 1);
+                    here[3] += 1;
+                }
+                D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+                    add(ALIASING, 1);
+                    here[4] += 1;
+                }
                 D3D12_RESOURCE_BARRIER_TYPE_UAV => {
                     // SAFETY: the type says which member is set.
                     if unsafe { &b.Anonymous.UAV }.pResource.is_none() {
                         add(GLOBAL_UAV, 1);
+                        here[1] += 1;
                     } else {
                         add(RES_UAV, 1);
+                        here[2] += 1;
                     }
                 }
                 _ => {}
             }
+        }
+        let at = std::panic::Location::caller();
+        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let n = sites.get_or_insert_with(Default::default).entry((at.file(), at.line())).or_default();
+        for (a, b) in n.iter_mut().zip(here) {
+            *a += b;
         }
     }
     // SAFETY: the caller's.
@@ -303,6 +324,19 @@ pub(crate) fn log(frames: f64) {
         hist(RUNS),
         hist(RUNS_IF_DROPPED),
     );
+    let mut sites: Vec<_> = SITES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default().into_iter().collect();
+    sites.sort_by_key(|(_, n)| std::cmp::Reverse(n[1] + n[2] + n[3] + n[4]));
+    for ((file, line), n) in sites.into_iter().take(16) {
+        let f = |i: usize| n[i] as f64 / frames;
+        tracing::info!(
+            "  barriers from {file}:{line} per frame: {:.0} calls, global UAV {:.0}, per-resource UAV {:.0}, transition {:.0}, aliasing {:.0}",
+            f(0),
+            f(1),
+            f(2),
+            f(3),
+            f(4)
+        );
+    }
 }
 
 #[cfg(test)]
