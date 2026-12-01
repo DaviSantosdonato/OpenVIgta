@@ -42,6 +42,33 @@ Both sides are near full at about 23 fps (43 ms a frame):
    running out at 13.6 min with their native RT).
 4. **Look.** Shadow blob, hair grain, dark forearm.
 
+### Step 1 results (2026-12-01): the waits are not what holds the card
+
+`ab-run.ps1` now scores frames under and over 8,000 draws apart (the same spawn gives 5,500 or
+11,000 draws a frame from run to run). Identical runs differ by about 0.5 fps.
+
+`VICTORY_BARRIER_STATS=1` now also names where in our code each barrier is recorded:
+
+| Source a frame | Calls | Barriers |
+| --- | --- | --- |
+| clamp passes of indirect executions (`indirect/batch.rs`) | 406 | 1,016 per-resource UAV, 406 transitions |
+| the title's waits (`list.rs`) | 793 | 793 global UAV |
+| the title's state changes (`list.rs`) | 569 | 569 transitions |
+| copies in the card's memory (`host.rs`, one list) | 16 | 774 per-resource UAV |
+| state preludes (`host.rs`) | 70 | 765 transitions |
+
+| Run (fps under / over 8k draws) | Barriers changed | fps |
+| --- | --- | --- |
+| base, twice | | 22.2-22.4 / 16.3-16.6 |
+| `VICTORY_QUIET_WAITS=1` + `VICTORY_WAIT_SHARE=1`, twice | per-resource UAV 1,793 -> 1,000 | 22.5-23.2 / 15.8-17.7 |
+| + `VICTORY_GROUP_WAITS=named` | title's global waits unchanged (788) | 22.5 / 17.0 |
+| + `VICTORY_INDIRECT_BATCH=3` | about the same | 23.2 / 17.2 |
+
+About 800 fewer barriers a frame made no difference beyond the noise. The card's time goes to
+the jobs themselves (about 2,500 small dispatches and executions a frame) or to something the
+list timestamps do not separate (cross-queue fence waits inside lists). Next: time one frame's
+work by kind with `VICTORY_GPU_TIMING`, and look at the 1,400 indirect executions a frame.
+
 ## Tried, no gain (do not repeat)
 
 | Switch | Result |
@@ -49,4 +76,5 @@ Both sides are near full at about 23 fps (43 ms a frame):
 | `VICTORY_RANGE_MEMO`, `VICTORY_REFRESH_FRONT`, `VICTORY_WIDE_THREADS=6` | no change |
 | `VICTORY_CARD_BUFFERS_MB=2048` (+ `VICTORY_TEXTURE_ROOM_PERCENT=70`) | all 3,420 title buffers (947 MB) were already on the card |
 | `VICTORY_CARD_WINDOWS_MB=768` | 770 MB of windows moved to the card, card time unchanged: the bus is not the limit |
+| `VICTORY_QUIET_WAITS=1`, `VICTORY_WAIT_SHARE=1`, `VICTORY_GROUP_WAITS=named`, `VICTORY_INDIRECT_BATCH=3` | fewer barriers, fps within noise (step 1 above) |
 | `VICTORY_ASK_FIRST=1` + `VICTORY_OFF_LINE=1` | +3 %, kept |
