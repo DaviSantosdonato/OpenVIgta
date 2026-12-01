@@ -1,7 +1,8 @@
 # LNX-victory: one port, everything merged
 
-> ⚠️ **Unstable branch.** New features land here first: expect glitches and crashes.
-> For the older, more stable version use [`main`](https://github.com/Linox-IDK/LNX-victory/tree/main).
+> ⚠️ New features land in [`one`](https://github.com/Linox-IDK/LNX-victory/tree/one) first;
+> [`main`](https://github.com/Linox-IDK/LNX-victory/tree/main) gets them once they have been played. Since
+> 2026-12-01 `main` is `one` (the older `main`, stable but far slower and rougher, is commit `541f07ea6`).
 
 LNX-victory runs an Xbox Series title natively on Windows from files you supply.
 It is a compatibility layer (console AMD wave64 shaders translated to DXIL, the console's
@@ -17,6 +18,26 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 > their limit, so I need to see how the port runs on better hardware: a card with more memory
 > (12 GB or more, RTX 4070/4080/4090/5070/5080/5090), a faster CPU (more cores or X3D) or a full
 > PCIe x16 slot. Join the Discord and post your specs, the fps on the overlay and the log.
+
+## At a glance (2026-12-01)
+
+<table>
+<tr><td colspan="3"><b>LNX-victory</b> &nbsp; <code>Windows</code> <code>NVIDIA</code> <code>AMD: runs, not tuned</code>
+&nbsp; <b>Playable</b>: story and free roam &nbsp; <code>RT ON</code> (native, RT cores)</td></tr>
+<tr><td>Frame rate</td><td><code>████████░░░░░░░░░░░░</code></td><td><b>22-23 fps</b> standing, 14-21 driving;
+45-47 / 28-41 with frame gen 2x</td></tr>
+<tr><td>Image</td><td><code>██████████░░░░░░░░░░</code></td><td>Series S profile, DLSS Ultra Performance or
+Performance: soft; speckles on car paint at night</td></tr>
+<tr><td>Memory use</td><td><code>████████████████░░░░</code></td><td><b>6.4 GB</b> VRAM (up to 7.8 of 8),
+<b>22 GB</b> committed (RAM + page file)</td></tr>
+<tr><td>Stutter</td><td><code>████████████████░░░░</code></td><td>after <code>-WarmAll</code>: 0 pipeline freezes,
+about 2-3 frames over 100 ms a minute</td></tr>
+<tr><td>Stability</td><td><code>████████████████░░░░</code></td><td>sessions of 20 min and more without a crash;
+a 4K output runs out of memory on 8 GB</td></tr>
+</table>
+
+Measured on one PC: RTX 5060 Ti 8 GB (PCIe 4.0 x8), Ryzen 5 9600X, 32 GB RAM, Windows 11. Bars: fps
+out of 60, memory out of 8 GB; image, stutter and stability are rough marks. Better PCs: see above.
 
 **This repository contains no game files, code or art.** You need your own legally obtained
 copy. Not affiliated with or endorsed by the title's publisher, Microsoft, NVIDIA or AMD.
