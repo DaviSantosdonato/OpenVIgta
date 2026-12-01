@@ -164,7 +164,5 @@ fn say(t: &mut Times) {
     let total: f64 = all.iter().map(|a| a.0).sum();
     let top: Vec<String> = all.iter().take(25).map(|(ms, n, name)| format!("{ms:.2} ms ({:.0}/frame) {name}", *n as f64 / frames)).collect();
     tracing::info!(frames, "the card's time per frame by program: {total:.1} ms in all; {}", top.join("; "));
-    for s in &mut t.sums {
-        *s = (0, 0);
-    }
+    t.sums.fill((0, 0));
 }

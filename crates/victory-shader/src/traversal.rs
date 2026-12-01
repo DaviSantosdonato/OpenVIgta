@@ -1366,7 +1366,7 @@ fn with_candidates(
     let mut values: Vec<(Reg, Cand)> = vec![(flags_reg, Cand::Const(0))];
     let mut tmin = Src::Const(0);
     let insts_in = |blocks: &[usize]| -> Vec<&ir::Inst> { blocks.iter().flat_map(|&b| &p.blocks[b].insts).collect() };
-    for i in insts_in(&sub) {
+    for i in insts_in(sub) {
         let Fields::Valu(v) = &i.fields else {
             if let (Fields::Sop { src, .. }, "s_cmp_lg_u32") = (&i.fields, i.name())
                 && let [Operand::Scalar { code, .. }, Operand::Const(128)] = src[..]

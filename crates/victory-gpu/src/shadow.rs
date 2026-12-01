@@ -11131,7 +11131,7 @@ fn tell_refresh(start: u64, len: u64, copied: usize) {
     let frame = crate::frame::current();
     let frames = frame.saturating_sub(t.frame).max(1) as f64;
     let mut all: Vec<((u64, u64), (u64, u64))> = t.by.drain().collect();
-    all.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    all.sort_by_key(|x| std::cmp::Reverse(x.1.0));
     let total: u64 = all.iter().map(|x| x.1.0).sum();
     let top: Vec<String> = all
         .iter()
