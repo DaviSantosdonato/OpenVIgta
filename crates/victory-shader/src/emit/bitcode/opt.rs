@@ -1719,11 +1719,13 @@ impl Module {
             Op::VolatileLoad(_) => Effect::Reads,
             Op::Load(p) => {
                 // A constant table reads the same whatever is stored (walk
-                // arbitrarily deep GEP chains).
+                // arbitrarily deep GEP chains); a writable global does not.
                 let mut cur = *p;
                 for _ in 0..=self.insts.len() {
                     match cur {
-                        V::Global(g) if self.globals[g as usize].init.is_some() => {
+                        V::Global(g)
+                            if self.globals[g as usize].init.is_some() && !self.globals[g as usize].writable =>
+                        {
                             return Effect::Pure;
                         }
                         V::Inst(g) => match &self.insts[g as usize].op {
