@@ -69,6 +69,24 @@ the jobs themselves (about 2,500 small dispatches and executions a frame) or to 
 list timestamps do not separate (cross-queue fence waits inside lists). Next: time one frame's
 work by kind with `VICTORY_GPU_TIMING`, and look at the 1,400 indirect executions a frame.
 
+### Step 2 first results (2026-12-01): moving work to a second thread is eaten by the refreshes
+
+| Run (fps under / over 8k draws) | Submitting thread | fps |
+| --- | --- | --- |
+| base (`VICTORY_RELAY=1`, the launcher's) | ~33-35 ms | 22.2-22.4 / 16.3-16.6 |
+| `VICTORY_RELAY=2` | 37.6 ms | 21.1 / 16.5 |
+| `VICTORY_RELAY=2` + `VICTORY_SUBMIT_SPLIT=1` | 34.7 ms, of it 4.5 ms moved to the sending thread | 21.2 / 17.2 |
+
+The split works (card-copy recording 2.9 ms and queueing 1.6 ms go to a thread of their own),
+but the refreshes grew by as much (13.4 ms against 8-11): the submitting thread prepares the
+next submission sooner and finds more to refresh. The submitting thread's 4.1 ms of waits for
+fetches are on the relay thread, not on it.
+
+What is left is the refreshes themselves: 7,000-9,000 a frame, 85 % known to copy nothing,
+about 1,100 that copy, some 59 MB of title memory a frame. Cutting that needs the card to read
+title memory where it is (no copy), the redesign the memory model calls for. `VICTORY_PORT_CONSTANTS=1`
+places nothing today ("not one stretch of a section").
+
 ## Tried, no gain (do not repeat)
 
 | Switch | Result |
@@ -77,4 +95,5 @@ work by kind with `VICTORY_GPU_TIMING`, and look at the 1,400 indirect execution
 | `VICTORY_CARD_BUFFERS_MB=2048` (+ `VICTORY_TEXTURE_ROOM_PERCENT=70`) | all 3,420 title buffers (947 MB) were already on the card |
 | `VICTORY_CARD_WINDOWS_MB=768` | 770 MB of windows moved to the card, card time unchanged: the bus is not the limit |
 | `VICTORY_QUIET_WAITS=1`, `VICTORY_WAIT_SHARE=1`, `VICTORY_GROUP_WAITS=named`, `VICTORY_INDIRECT_BATCH=3` | fewer barriers, fps within noise (step 1 above) |
+| `VICTORY_RELAY=2`, with or without `VICTORY_SUBMIT_SPLIT=1` | within noise or slower (step 2 above) |
 | `VICTORY_ASK_FIRST=1` + `VICTORY_OFF_LINE=1` | +3 %, kept |
