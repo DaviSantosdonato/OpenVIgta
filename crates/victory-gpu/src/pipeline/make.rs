@@ -1927,13 +1927,32 @@ mod tests {
     /// gets the same pending pipeline; one not on the list gets its own.
     #[test]
     fn a_pipeline_made_ready_is_the_one_the_title_gets() {
+        // A pipeline of this test's own: the early list is the process's, and
+        // other tests put empty pipelines (the same key) on it.
+        let own = || {
+            vec![Arc::new(Shader {
+                stage: "compute",
+                hash: "ea51e0adea51e0ad".to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                mirror: None,
+                #[cfg(windows)]
+                translated: OnceLock::new(),
+                #[cfg(windows)]
+                masked: false,
+                #[cfg(windows)]
+                masked_twin: OnceLock::new(),
+            })]
+        };
         let graphics = || None;
-        let first = adopt(Pending::new(Vec::new(), graphics()));
-        let again = adopt(Pending::new(Vec::new(), graphics()));
+        let first = adopt(Pending::new(own(), graphics()));
+        let again = adopt(Pending::new(own(), graphics()));
         assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
         super::super::library::note_used(&first.key);
-        let ready = adopt(Pending::new(Vec::new(), graphics()));
-        let title = adopt(Pending::new(Vec::new(), graphics()));
+        let ready = adopt(Pending::new(own(), graphics()));
+        let title = adopt(Pending::new(own(), graphics()));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
     }
 
