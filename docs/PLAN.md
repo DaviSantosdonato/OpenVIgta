@@ -103,7 +103,15 @@ place in the PC's memory is a loss for this buffer.
 
 The other way round: the ring in the card's memory, written by the CPU through the BAR. This PC
 has Resizable BAR on (BAR1 8,192 MiB). Untested switches for it: `VICTORY_WC_BAR`,
-`VICTORY_SEND_BAR`, `VICTORY_WINDOWS_BAR_MB`. Next: read what they do and test them.
+`VICTORY_SEND_BAR`, `VICTORY_WINDOWS_BAR_MB`.
+
+`VICTORY_WC_BAR=1` tested: **slower, 20.2 / 15.6 fps** (base 22.4 / 16.3). The card got
+lighter (83 % busy against 91), but the refreshes still run: they now write the 174 MB ring's
+changes into card memory through the bus (26 MB a frame in 15 refreshes, 12.1 ms against 8-10).
+The switch moves where the copy lands, not the copy. `VICTORY_SEND_BAR` is documented as a loss
+for the same reason (8-9 ms of filling against 3). The real gain needs the title to write the
+ring where the card reads it, with no refresh at all: the title's own pages of that buffer
+backed by card memory, which the CPU must then never read back.
 
 ## Tried, no gain (do not repeat)
 
@@ -114,4 +122,5 @@ has Resizable BAR on (BAR1 8,192 MiB). Untested switches for it: `VICTORY_WC_BAR
 | `VICTORY_CARD_WINDOWS_MB=768` | 770 MB of windows moved to the card, card time unchanged: the bus is not the limit |
 | `VICTORY_QUIET_WAITS=1`, `VICTORY_WAIT_SHARE=1`, `VICTORY_GROUP_WAITS=named`, `VICTORY_INDIRECT_BATCH=3` | fewer barriers, fps within noise (step 1 above) |
 | `VICTORY_RELAY=2`, with or without `VICTORY_SUBMIT_SPLIT=1` | within noise or slower (step 2 above) |
+| `VICTORY_WC_BAR=1` | slower: 20.2 / 15.6 (step 2b above) |
 | `VICTORY_ASK_FIRST=1` + `VICTORY_OFF_LINE=1` | +3 %, kept |
