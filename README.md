@@ -19,25 +19,55 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 > (12 GB or more, RTX 4070/4080/4090/5070/5080/5090), a faster CPU (more cores or X3D) or a full
 > PCIe x16 slot. Join the Discord and post your specs, the fps on the overlay and the log.
 
-## At a glance (2026-12-01)
+## At a glance: PortWatch test (2026-12-01)
 
+Run to [PortWatch](https://portwatch-vi.xyz)'s test rules: **render 2560x1440, output 3840x2160**
+(Series X profile), **DLSS Quality**, **no frame generation**, no driver upscaling (RSR/NIS). New
+game, the prologue. Click a test to switch:
+
+<details open>
+<summary><b>RT ON</b> (native, RT cores): 7 fps, out of memory after 7 min</summary>
+<br>
 <table>
 <tr><td colspan="3"><b>LNX-victory</b> &nbsp; <code>Windows</code> <code>NVIDIA</code> <code>AMD: runs, not tuned</code>
-&nbsp; <b>Playable</b>: story and free roam &nbsp; <code>RT ON</code> (native, RT cores)</td></tr>
-<tr><td>Frame rate</td><td><code>████████░░░░░░░░░░░░</code></td><td><b>22-23 fps</b> standing, 14-21 driving;
-45-47 / 28-41 with frame gen 2x</td></tr>
-<tr><td>Image</td><td><code>██████████░░░░░░░░░░</code></td><td>Series S profile, DLSS Ultra Performance or
-Performance: soft; speckles on car paint at night</td></tr>
-<tr><td>Memory use</td><td><code>████████████████░░░░</code></td><td><b>6.4 GB</b> VRAM (up to 7.8 of 8),
-<b>22 GB</b> committed (RAM + page file)</td></tr>
-<tr><td>Stutter</td><td><code>████████████████░░░░</code></td><td>after <code>-WarmAll</code>: 0 pipeline freezes,
-about 2-3 frames over 100 ms a minute</td></tr>
-<tr><td>Stability</td><td><code>████████████████░░░░</code></td><td>sessions of 20 min and more without a crash;
-a 4K output runs out of memory on 8 GB</td></tr>
+&nbsp; <code>1440p → 4K</code> <code>DLSS Quality</code> <code>no FG</code> <code>RT ON</code> &nbsp; <b>Not playable on 8 GB</b></td></tr>
+<tr><td>Frame rate</td><td><code>██░░░░░░░░░░░░░░░░░░</code></td><td><b>~7 fps</b> in the prologue (median frame 137 ms);
+26 on the opening titles</td></tr>
+<tr><td>Image</td><td><code>██████░░░░░░░░░░░░░░</code></td><td>sharp when loaded, but textures missing on
+every scene change (20,000 uploads refused for want of room)</td></tr>
+<tr><td>Memory use</td><td><code>████████████████████</code> ▲</td><td><b>12.5 GB</b> VRAM wanted against a budget of 6.6
+(the rest spilled to PC memory), <b>32 GB</b> committed</td></tr>
+<tr><td>Stutter</td><td><code>██░░░░░░░░░░░░░░░░░░</code></td><td>730 frames over 100 ms in 2 minutes</td></tr>
+<tr><td>Stability</td><td><code>█░░░░░░░░░░░░░░░░░░░</code></td><td>stopped after 7 min: out of memory
+(<code>0x8007000E</code>)</td></tr>
 </table>
+</details>
 
-Measured on one PC: RTX 5060 Ti 8 GB (PCIe 4.0 x8), Ryzen 5 9600X, 32 GB RAM, Windows 11. Bars: fps
-out of 60, memory out of 8 GB; image, stutter and stability are rough marks. Better PCs: see above.
+<details>
+<summary><b>RT OFF</b>: 9-15 fps, stopped at a cutscene movie after 4 min</summary>
+<br>
+<table>
+<tr><td colspan="3"><b>LNX-victory</b> &nbsp; <code>Windows</code> <code>NVIDIA</code> <code>AMD: runs, not tuned</code>
+&nbsp; <code>1440p → 4K</code> <code>DLSS Quality</code> <code>no FG</code> <code>RT OFF</code> &nbsp; <b>Not playable on 8 GB</b></td></tr>
+<tr><td>Frame rate</td><td><code>█████░░░░░░░░░░░░░░░</code></td><td><b>9-15 fps</b> in the prologue (median frame 72 ms)</td></tr>
+<tr><td>Image</td><td><code>████████░░░░░░░░░░░░</code></td><td>close to RT on (the title's own shadow maps,
+screen-space reflections and baked light), textures still missing (82,000 uploads refused)</td></tr>
+<tr><td>Memory use</td><td><code>████████████████████</code> ▲</td><td><b>8.9 GB</b> VRAM wanted against a budget of 6.8,
+<b>27 GB</b> committed: about 4 GB less than RT on</td></tr>
+<tr><td>Stutter</td><td><code>████░░░░░░░░░░░░░░░░</code></td><td>349 frames over 100 ms in 2.5 minutes</td></tr>
+<tr><td>Stability</td><td><code>█░░░░░░░░░░░░░░░░░░░</code></td><td>stopped after 4 min when a cutscene movie began:
+an invalid command (<code>0x80070057</code>), not memory; not looked at yet</td></tr>
+</table>
+</details>
+
+Measured on one PC: RTX 5060 Ti 8 GB (PCIe 4.0 x8), Ryzen 5 9600X, 32 GB RAM, Windows 11, both
+tests with ray tracing as named. Bars: fps out of 60, memory out of the 8 GB card (▲ = over it);
+image, stutter and stability are rough marks. **These settings need a 12 GB card or more**: testers
+with one, see above.
+
+How it plays on 8 GB with the recommended settings instead (Series S, DLSS Ultra Performance or
+Performance, RT on, frame gen 2x): 22-23 fps standing and 14-21 driving (45-47 / 28-41 with frame
+gen), 6.4 GB VRAM, no pipeline freezes after `-WarmAll`, 20-minute sessions without a crash.
 
 **This repository contains no game files, code or art.** You need your own legally obtained
 copy. Not affiliated with or endorsed by the title's publisher, Microsoft, NVIDIA or AMD.
