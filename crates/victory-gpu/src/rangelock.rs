@@ -129,6 +129,12 @@ impl RangeLock {
     fn readers(&self) -> usize {
         self.state().reading.len()
     }
+
+    /// Whether a writer has set out its ranges (for tests).
+    #[cfg(test)]
+    fn writer_waiting(&self) -> bool {
+        !self.state().writing.is_empty()
+    }
 }
 
 pub(crate) struct RangeRead<'a> {
@@ -221,6 +227,13 @@ mod tests {
                 done.store(true, Ordering::SeqCst);
             })
         };
+        // Until the writer has set out its ranges (a slow machine may take a
+        // while to start the thread), then a little more.
+        let start = std::time::Instant::now();
+        while !lock.writer_waiting() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the writer never asked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         std::thread::sleep(Duration::from_millis(50));
         assert!(!done.load(Ordering::SeqCst), "the writer went on past a reader of its range");
         // While it waits, new readers of its range wait too; others do not.
