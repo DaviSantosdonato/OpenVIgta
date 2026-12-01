@@ -146,6 +146,16 @@ A 19-minute run with a recorded drive at night (side streets, a main road, a par
 | Frames over 100 ms | 10 in the 4 minutes around the drive, longest 233 ms (one 583 ms when the clip was being saved) |
 | Whole run | 28 frames over 100 ms in 18 minutes; the longest (2.3 s) was while loading in |
 
+### PortWatch settings on 8 GB (2026-12-01): too much
+
+PortWatch's test (2560x1440 rendered, 3840x2160 output, DLSS Quality, no frame generation), new
+game, native RT, same PC: the opening titles ran at 26 fps, the prologue at about **7 fps**
+(median frame 137 ms, 730 frames over 100 ms in 2 minutes) with textures missing on scene changes.
+The card had **12.5 GB in use against a budget of 6.6 GB** (the rest in shared PC memory), 20,000
+texture uploads refused for want of room, 10,700 waiting. After 7 minutes it stopped: "a host
+command list did not close (0x8007000E)", out of memory. A 4K output needs a 12 GB card or more;
+on 8 GB use Series S with DLSS Performance or Ultra Performance.
+
 Seen in the clip: grainy speckles on car paint at night (worst on the sides, a checkered
 strip along the sill), and some billboards and overhead signs drawn as plain black or grey
 panels. Both still to look at.
