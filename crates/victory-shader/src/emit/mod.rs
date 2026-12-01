@@ -146,6 +146,7 @@ pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    NATIVE_SCENES, NATIVE_TABLE_BYTES, NATIVE_TABLES, USER_NATIVE_SCENES,
 };
 
 /// The loop limit without an override: 2^20.
@@ -712,13 +713,26 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         water_tile_append::rewrite(&mut native)?;
     }
     let p = crate::spill::build(&native)?;
+    // Local, native ray tracing: its traversal loops as ray queries, where
+    // that translates; the console's loops otherwise.
+    if let Some(q) = crate::traversal::replaced(&p) {
+        match translate_program(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => crate::traversal::note(format!("native trace: the program did not translate so ({e}); the console's walk kept")),
+        }
+    }
+    translate_program(&c, &native, &p)
+}
+
+/// [`translate_plain`] of the program `p` of `native`.
+fn translate_program(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// Meet sites the face-relocation compute emitted, or 0 before it is translated.

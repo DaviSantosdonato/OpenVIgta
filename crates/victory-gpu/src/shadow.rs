@@ -7011,6 +7011,9 @@ impl Shadow {
         let n = self.update_ranges(address, len);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        if refresh_tell() && n > 0 {
+            tell_refresh(self.start, self.len, n);
+        }
         n
     }
 
@@ -11100,6 +11103,47 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+
+/// Local diagnostics (`VICTORY_REFRESH_TELL=1`): the bytes refreshes copy, by host copy,
+/// logged every 10 seconds as megabytes a frame, the 15 biggest first.
+fn refresh_tell() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_TELL"))
+}
+
+struct Told {
+    by: std::collections::HashMap<(u64, u64), (u64, u64)>,
+    since: std::time::Instant,
+    frame: u64,
+}
+
+static TOLD: Mutex<Option<Told>> = Mutex::new(None);
+
+fn tell_refresh(start: u64, len: u64, copied: usize) {
+    let mut guard = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    let t = guard.get_or_insert_with(|| Told { by: Default::default(), since: std::time::Instant::now(), frame: crate::frame::current() });
+    let e = t.by.entry((start, len)).or_insert((0, 0));
+    e.0 += copied as u64;
+    e.1 += 1;
+    if t.since.elapsed() < std::time::Duration::from_secs(10) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let frames = frame.saturating_sub(t.frame).max(1) as f64;
+    let mut all: Vec<((u64, u64), (u64, u64))> = t.by.drain().collect();
+    all.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    let total: u64 = all.iter().map(|x| x.1.0).sum();
+    let top: Vec<String> = all
+        .iter()
+        .take(15)
+        .map(|((start, len), (bytes, n))| {
+            format!("{:.2} MB ({:.0}/frame) of {start:#x}+{} MB", *bytes as f64 / 1048576.0 / frames, *n as f64 / frames, len >> 20)
+        })
+        .collect();
+    tracing::info!(frames, "refreshes by host copy, a frame: {:.1} MB in all over {} copies; {}", total as f64 / 1048576.0 / frames, all.len(), top.join("; "));
+    t.since = std::time::Instant::now();
+    t.frame = frame;
+}
 #[cfg(test)]
 mod wide_chunk_tests {
     use super::{claim, shares, wide_each_from};

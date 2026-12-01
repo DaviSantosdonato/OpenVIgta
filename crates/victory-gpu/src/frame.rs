@@ -290,6 +290,11 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
+    // Before a present: room for its frame in the screen's queue.
+    #[cfg(windows)]
+    if kind == 2 {
+        crate::host::wait_for_frame_room();
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT

@@ -156,6 +156,18 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
 
+/// `RootType::Other` code of a user-data dword the host computes (local,
+/// native ray tracing): the view heap slot of the native scenes' lookup
+/// table; the scenes follow it ([`Shader::native_scene`]).
+pub const USER_NATIVE_SCENES: u32 = 0x110;
+/// The most native scenes a lookup table holds.
+pub const NATIVE_SCENES: u32 = 16;
+/// The native traces' instance tables (local, native ray tracing): a ring of
+/// this many, each of `NATIVE_TABLE_BYTES`, in the view heap slot after the
+/// geometry pool; the scenes word's top byte names the one a dispatch reads.
+pub const NATIVE_TABLES: u32 = 16;
+pub const NATIVE_TABLE_BYTES: u32 = 256 << 10;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
@@ -169,6 +181,9 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Inline ray tracing (`RaytracingTier1_1`): a ray query (local, native
+    /// ray tracing).
+    pub const RAYTRACING_1_1: u64 = 1 << 25;
     pub const INT64: u64 = 1 << 20;
     /// DXR 1.1 inline ray tracing (`RayQuery`), `ShaderFlags` bit 25 (`SFI0` `0x10_0000`).
     pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
@@ -731,6 +746,203 @@ impl Shader {
             216,
             &[h, p],
         )
+    }
+
+    /// A ray-tracing structure in the view heap at `index`
+    /// (`RaytracingAccelerationStructure`, resource kind 16; local, native
+    /// ray tracing).
+    pub fn scene_handle(&mut self, block: usize, index: V, nonuniform: bool) -> V {
+        self.heap_handle_at(block, index, false, nonuniform, (16, 0), true)
+    }
+
+    /// The native scene the console's structure descriptor names (dwords
+    /// `d0`, `d1`: the base address, 40 bits in 256-byte units, in dword 0
+    /// and the low byte of dword 1): looked for in the lookup table at view
+    /// heap slot `base` (a raw buffer: dword 0 the count, then per scene its
+    /// title range [start, end) in 256-byte units, as low dword, high byte,
+    /// low dword, high byte, from byte 16), whose scenes are in the slots
+    /// after it. Gives whether one was found and its handle (scene 0's if
+    /// none).
+    pub fn native_scene(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
+        let (found, index) = self.native_scene_index(block, base, d0, d1);
+        let scene = self.native_scene_at(block, base, index);
+        (found, scene)
+    }
+
+    /// The scene of number `index` in the slots after the lookup table at
+    /// `base` ([`Shader::native_scene`]).
+    pub fn native_scene_at(&mut self, block: usize, base: V, index: V) -> V {
+        let one = self.m.i32(1);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, base, one);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, at, index);
+        self.scene_handle(block, at, false)
+    }
+
+    /// [`Shader::native_scene`]'s lookup: whether one was found, and its
+    /// number (0 if none).
+    pub fn native_scene_index(&mut self, block: usize, base: V, d0: V, d1: V) -> (V, V) {
+        use super::bitcode::{Bin, Cast, pred};
+        let i32t = self.t.i32;
+        let table = self.heap_handle_at(block, base, false, false, (11, 0), true);
+        let load = |s: &mut Self, byte: u32| -> [V; 4] {
+            let (at, undef, mask, align) = (s.m.i32(byte), s.m.undef(i32t), s.m.i8(0xF), s.m.i32(4));
+            let res = s.t.res_ret;
+            let r = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[table, at, undef, mask, align]);
+            [0, 1, 2, 3].map(|k| {
+                let x = s.m.extract(block, r, k);
+                s.m.cast(block, Cast::Bitcast, x, i32t)
+            })
+        };
+        let count = load(self, 0)[0];
+        let ff = self.m.i32(0xFF);
+        let hi = self.m.bin(block, Bin::And, d1, ff);
+        let lo = d0;
+        let mut found = self.m.bool(false);
+        let mut index = self.m.i32(0);
+        for i in 0..NATIVE_SCENES {
+            let [s_lo, s_hi, e_lo, e_hi] = load(self, 16 + 16 * i);
+            // (hi, lo) >= (s_hi, s_lo) and < (e_hi, e_lo).
+            let above = self.m.cmp(block, pred::IUGT, hi, s_hi);
+            let same = self.m.cmp(block, pred::EQ, hi, s_hi);
+            let lo_ge = self.m.cmp(block, pred::IUGE, lo, s_lo);
+            let at_start = self.m.bin(block, Bin::And, same, lo_ge);
+            let from = self.m.bin(block, Bin::Or, above, at_start);
+            let below = self.m.cmp(block, pred::IULT, hi, e_hi);
+            let same_end = self.m.cmp(block, pred::EQ, hi, e_hi);
+            let lo_lt = self.m.cmp(block, pred::IULT, lo, e_lo);
+            let before_end = self.m.bin(block, Bin::And, same_end, lo_lt);
+            let to = self.m.bin(block, Bin::Or, below, before_end);
+            let n = self.m.i32(i);
+            let listed = self.m.cmp(block, pred::IULT, n, count);
+            let inside = self.m.bin(block, Bin::And, from, to);
+            let inside = self.m.bin(block, Bin::And, inside, listed);
+            let t = self.m.bool(true);
+            let first = self.m.bin(block, Bin::Xor, found, t);
+            let take = self.m.bin(block, Bin::And, inside, first);
+            index = self.m.select(block, take, n, index);
+            found = self.m.bin(block, Bin::Or, found, take);
+        }
+        (found, index)
+    }
+
+    /// Adds `value` to counter `dword` of the native traces' counters (a
+    /// raw buffer in the view heap slot after the scenes the lookup table at
+    /// `base` is followed by; local, native ray tracing).
+    pub fn native_count(&mut self, block: usize, base: V, dword: u32, value: V) {
+        let i32t = self.t.i32;
+        let slot = self.m.i32(1 + NATIVE_SCENES);
+        let at = self.m.bin(block, super::bitcode::Bin::Add, base, slot);
+        let h = self.heap_handle_at(block, at, false, false, (11 | 0x1000, 0), true);
+        let (add, byte, undef) = (self.m.i32(0), self.m.i32(4 * dword), self.m.undef(i32t));
+        self.op(block, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, add, byte, undef, undef, value]);
+    }
+
+    /// `WaveIsFirstLane()`.
+    pub fn wave_first(&mut self, block: usize) -> V {
+        self.flags |= flags::WAVE_OPS;
+        let i1 = self.t.i1;
+        self.op(block, "waveIsFirstLane", Attr::NoUnwind, i1, 110, &[])
+    }
+
+    /// `WaveActiveCountBits(b)`.
+    pub fn wave_count(&mut self, block: usize, b: V) -> V {
+        self.flags |= flags::WAVE_OPS;
+        let i32t = self.t.i32;
+        self.op(block, "waveAllOp", Attr::NoUnwind, i32t, 135, &[b])
+    }
+
+    /// A ray query (`RayQuery<flags>`): its handle. Declares inline ray
+    /// tracing.
+    pub fn ray_query(&mut self, block: usize, flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_1_1;
+        let f = self.m.i32(flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[f])
+    }
+
+    /// `TraceRayInline` of ray query `query` into `scene` (a [`Shader::scene_handle`]):
+    /// `ray` is origin x y z, t min, direction x y z, t max.
+    pub fn trace_ray_inline(&mut self, block: usize, query: V, scene: V, flags: V, mask: V, ray: [V; 8]) {
+        let mut args = vec![query, scene, flags, mask];
+        args.extend(ray);
+        let void = self.t.void;
+        self.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+    }
+
+
+    /// `CommittedStatus()`: 0 nothing, 1 a triangle, 2 a procedural primitive.
+    pub fn ray_query_committed_status(&mut self, block: usize, query: V) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[query])
+    }
+
+    /// A candidate's value of a ray query: `CandidateInstanceID()` (202),
+    /// `CandidateGeometryIndex()` (203), `CandidateInstanceContributionToHitGroupIndex()` (214).
+    pub fn ray_query_candidate(&mut self, block: usize, query: V, op: u32) -> V {
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, op, &[query])
+    }
+
+    /// `CandidateTriangleRayT()`.
+    pub fn ray_query_candidate_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[query])
+    }
+
+    /// `CommittedTriangleBarycentrics()[component]`.
+    pub fn ray_query_committed_barycentric(&mut self, block: usize, query: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[query, c])
+    }
+
+    /// `CommittedObjectToWorld3x4()[row][column]` (`op` 188) and the like.
+    pub fn ray_query_matrix(&mut self, block: usize, query: V, op: u32, row: u32, column: u8) -> V {
+        let f32t = self.t.f32;
+        let (r, c) = (self.m.i32(row), self.m.i8(column));
+        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, op, &[query, r, c])
+    }
+
+    /// The native traces' geometry pool and instance tables (raw views in
+    /// the view heap slots after the counters, past the lookup table at
+    /// `base`).
+    pub fn native_geometry(&mut self, block: usize, base: V) -> (V, V) {
+        let (k2, k3) = (self.m.i32(2 + NATIVE_SCENES), self.m.i32(3 + NATIVE_SCENES));
+        let (a, b) = (self.m.bin(block, super::bitcode::Bin::Add, base, k2), self.m.bin(block, super::bitcode::Bin::Add, base, k3));
+        let pool = self.heap_handle_at(block, a, false, false, (11, 0), true);
+        let tables = self.heap_handle_at(block, b, false, false, (11, 0), true);
+        (pool, tables)
+    }
+
+    /// `CandidateTriangleBarycentrics()[component]`.
+    pub fn ray_query_candidate_barycentric(&mut self, block: usize, query: V, component: u8) -> V {
+        let f32t = self.t.f32;
+        let c = self.m.i8(component);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[query, c])
+    }
+
+    /// `CandidateTriangleFrontFace()`.
+    pub fn ray_query_candidate_front_face(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 191, &[query])
+    }
+
+    /// `CommittedTriangleFrontFace()`.
+    pub fn ray_query_committed_front_face(&mut self, block: usize, query: V) -> V {
+        let i1 = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[query])
+    }
+
+    /// `CommitNonOpaqueTriangleHit()`.
+    pub fn ray_query_commit(&mut self, block: usize, query: V) {
+        let void = self.t.void;
+        self.op(block, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[query]);
+    }
+
+    /// `CommittedRayT()`.
+    pub fn ray_query_committed_t(&mut self, block: usize, query: V) -> V {
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[query])
     }
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when

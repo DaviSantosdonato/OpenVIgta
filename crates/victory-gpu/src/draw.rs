@@ -2507,6 +2507,16 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        // Local, native ray tracing: the native scenes' lookup table in the
+        // bound view heap (u32::MAX: none; the shader then traces natively
+        // nowhere).
+        if kind == victory_shader::emit::USER_NATIVE_SCENES {
+            let heap = match self.heaps[0] {
+                0 => None,
+                h => crate::descriptor::heap(h as This).host(),
+            };
+            return crate::native_rt::scenes_word(heap);
+        }
         if kind == victory_shader::emit::USER_PIXEL_MASK {
             return self.pixel_mask().unwrap_or(0xf);
         }
@@ -2684,6 +2694,9 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if crate::host::placed_tell() {
+            crate::host::writing_program(crate::pipeline::first_hash(self.pipeline as This));
+        }
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -5049,6 +5062,9 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        if crate::host::placed_tell() {
+            crate::host::writing_program(crate::pipeline::first_hash(self.pipeline as This));
+        }
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -5127,8 +5143,10 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&list.list, &crate::pipeline::label(self.pipeline as This))).flatten();
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        crate::pipe_times::end(&list.list, stamp);
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -6517,11 +6535,13 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&list.list, &crate::pipeline::label(self.pipeline as This))).flatten();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::pipe_times::end(&list.list, stamp);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6703,11 +6723,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let stamp = crate::pipe_times::on().then(|| crate::pipe_times::begin(&list.list, &crate::pipeline::label(self.pipeline as This))).flatten();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::pipe_times::end(&list.list, stamp);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             self.finish_depth_writes(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -7223,6 +7245,9 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
+                let stamp = crate::pipe_times::on()
+                    .then(|| crate::pipe_times::begin(&list.list, &format!("indirect {}", crate::pipeline::label(self.pipeline as This))))
+                    .flatten();
                 unsafe {
                     list.list.ExecuteIndirect(
                         signature,
@@ -7233,6 +7258,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                crate::pipe_times::end(&list.list, stamp);
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

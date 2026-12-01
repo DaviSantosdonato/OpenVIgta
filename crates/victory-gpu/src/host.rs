@@ -7647,6 +7647,44 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     back
 }
 
+/// Local diagnostics (`VICTORY_PLACED_TELL=1`): the copies at their place
+/// that refuse submissions are logged (`card_steps`), with the programs that
+/// declared the latest writes of their bytes.
+pub(crate) fn placed_tell() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_TELL"))
+}
+
+thread_local! {
+    /// The program of the dispatch or draw being prepared ([`placed_tell`]).
+    static WRITING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The program of the dispatch or draw being prepared on this thread.
+pub(crate) fn writing_program(hash: Option<String>) {
+    WRITING.with(|w| *w.borrow_mut() = hash);
+}
+
+/// The latest declared writes of title memory: (address, bytes, by whom).
+static WRITERS: Mutex<std::collections::VecDeque<(usize, usize, String)>> = Mutex::new(std::collections::VecDeque::new());
+
+fn note_writer(at: usize, len: usize, who: String) {
+    let mut w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    if w.back().is_some_and(|b| b.0 == at && b.1 == len && b.2 == who) {
+        return;
+    }
+    w.push_back((at, len, who));
+    while w.len() > 200_000 {
+        w.pop_front();
+    }
+}
+
+/// Who declared the latest write of the byte at `at`.
+pub(super) fn who_wrote(at: usize) -> Option<String> {
+    let w = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+    w.iter().rev().find(|(a, n, _)| *a <= at && at < a + n).map(|x| format!("{} ({:#x}+{:#x})", x.2, x.0, x.1))
+}
+
 /// The walls trace (`VICTORY_WALLS_TRACE=1` or `2`; off by default): log
 /// lines that say what the title's CPU was given while it decided whether
 /// the camera is in a room. The values of the small read-backs
@@ -12343,6 +12381,10 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if placed_tell() {
+            let who = WRITING.with(|w| w.borrow().clone()).unwrap_or_else(|| "a shader".into());
+            note_writer(address, len, who);
+        }
         let mut deferred = self.deferred();
         if let Some(log) = &mut deferred.batch_writes {
             log.note(address as u64, len as u64);
@@ -15908,7 +15950,37 @@ fn tearing(factory: &IDXGIFactory2) -> bool {
 
 /// The swap chain's flags for [`tearing`].
 fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
-    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    let flags = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
+    if frame_latency().is_some() { flags | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT } else { flags }
+}
+
+/// `VICTORY_FRAME_LATENCY=<1..3>` (local): the swap chain keeps at most that many frames
+/// queued, and the title's wait for the flip before each present waits for room
+/// ([`wait_for_frame_room`]). Unset: DXGI's three and no wait, as before. Behind a busy
+/// card the title otherwise ran up to three frames ahead of the screen (its frame
+/// interval's period is 3), and the picture came 100 ms and more behind the sound.
+pub(crate) fn frame_latency() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_FRAME_LATENCY").ok()?.trim().parse::<u32>().ok().filter(|n| (1..=3).contains(n))?;
+        tracing::info!(frames = n, "VICTORY_FRAME_LATENCY: frames queued for the screen at most");
+        Some(n)
+    })
+}
+
+/// The swap chain's frame latency waitable object ([`frame_latency`]), 0 before there is one.
+static FRAME_ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Waits (at most 100 ms) until the swap chain has room for another frame
+/// ([`frame_latency`]); at once without one.
+pub(crate) fn wait_for_frame_room() {
+    let handle = FRAME_ROOM.load(std::sync::atomic::Ordering::Relaxed);
+    if handle == 0 {
+        return;
+    }
+    let _waited = crate::timeline::span("the screen's queue is full");
+    // SAFETY: the swap chain's waitable object, alive while the swap chain is.
+    unsafe { windows_sys::Win32::System::Threading::WaitForSingleObjectEx(handle as _, 100, 1) };
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -17388,6 +17460,18 @@ impl Host {
                     }
                 }
             } };
+            if let Some(n) = frame_latency()
+                && let Ok(chain) = swap_chain.cast::<IDXGISwapChain2>()
+            {
+                match chain.SetMaximumFrameLatency(n) {
+                    Ok(()) => {
+                        let room = chain.GetFrameLatencyWaitableObject();
+                        FRAME_ROOM.store(room.0 as usize, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(frames = n, "the swap chain keeps few frames queued");
+                    }
+                    Err(e) => tracing::warn!(error = %e, "no frame latency limit"),
+                }
+            }
             no_alt_enter(&swap_chain, hwnd);
             let copy = self.new_list()?;
             copy.close();

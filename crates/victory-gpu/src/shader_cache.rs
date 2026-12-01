@@ -383,7 +383,9 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
             Some(MeshLink::Pixel { .. }) => emit::link_pixel(c),
             Some(MeshLink::Mesh(pixel)) => emit::link_mesh(c, *pixel),
         };
-        emit::with_program(&hash[..16], || {
+        // Local, native ray tracing: the traversal loops of the programs it
+        // knows by hash become ray queries (`VICTORY_RT_NATIVE_TRACE`).
+        let (out, notes) = victory_shader::traversal::with_shader(&hash[..16], || emit::with_program(&hash[..16], || {
             let out = if masked { emit::with_pixel_mask(run) } else { run() };
             // (The programs still held to their header's LDS size, to find the face ones
             // missing from the exempt list.)
@@ -397,10 +399,18 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
                 );
             }
             out
-        })
-        .map_err(|e| e.to_string())
+        }));
+        for note in notes {
+            tracing::info!("{note}");
+        }
+        out.map_err(|e| e.to_string())
     };
-    let key = variant_key(build(), link.as_ref(), masked);
+    let mut key = variant_key(build(), link.as_ref(), masked);
+    // (only those programs' cache entries depend on it)
+    let name = blake3::hash(container).to_hex();
+    if let Some(extra) = victory_shader::traversal::translation_key(&name[..16]) {
+        key = *blake3::Hasher::new().update(&key).update(&extra).finalize().as_bytes();
+    }
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),

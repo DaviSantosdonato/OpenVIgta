@@ -209,6 +209,11 @@ pub mod signature;
 pub mod start_notice;
 #[cfg(windows)]
 pub mod streamline;
+/// Native ray-tracing builds (local, `VICTORY_BVH_NATIVE=1`).
+#[cfg(windows)]
+pub mod native_rt;
+#[cfg(windows)]
+mod pipe_times;
 #[cfg(windows)]
 pub mod upscale_fallback;
 mod switch;
