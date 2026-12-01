@@ -102,6 +102,22 @@ estimate of the time left. The console window shows the full log.
   6-core CPU). After that it only builds what is new. A new build or graphics driver may need
   a new preload.
 
+### Full warm-up against freezes (`-WarmAll`, optional)
+
+A normal preload builds only the pipelines **earlier runs drew with** (about 2,400 of the
+83,500 the title creates). Every other one is compiled the first time a draw needs it, which
+freezes the game for 0.5 to 5 seconds (and longer while the PC is short of memory). Once:
+
+```powershell
+.\scripts\play-nvidia.ps1 -Exe <your game folder>\<game exe> -SeriesS -Dlss performance -WarmAll
+```
+
+It builds every known pipeline and exits; then play as usual. Measured on a Ryzen 5 9600X with
+an RTX 5060 Ti: 21 minutes, 72,061 pipelines, the NVIDIA shader cache grew by 1.5 GB. In the
+next run at the same spot: **no in-play pipeline waits** (before: a 4-5 s freeze in nearly every
+run), longest frame 131 ms against 4,000-5,400. Use the same switches as when you play (they
+are part of the shaders' keys), and run it again after a new build or graphics driver.
+
 The preload system is VIctory-NVIDIA's (GPL-3.0), credited below.
 
 ## LNX-VI launcher (`launcher/`)

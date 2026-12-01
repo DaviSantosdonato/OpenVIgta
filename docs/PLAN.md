@@ -125,9 +125,9 @@ book** ("Pipeline warm-up: only pipelines used by earlier runs (--all warms ever
 pipeline)"). Every other one is compiled in play. The book itself is complete (it stops
 growing because the title creates nothing new).
 
-Fix to try: `victory warm --all` once (81,000 more pipelines, about 1-2 hours on 12 threads,
-the driver's cache on C: grows, maybe 10-20 GB; it is 12 GB now). Then a long walk or drive
-and the count of in-play compiles and frames over 100 ms.
+Fixed: `-WarmAll` (launcher option, `victory preload --all`) once: 72,061 pipelines in 21 minutes,
+the driver's cache +1.5 GB. The next run, same spot: 0 in-play pipeline waits, longest frame 131 ms
+(before: 4,000-5,400), 3 frames over 100 ms in 188 s. Still to check: a long drive.
 
 ## Tried, no gain (do not repeat)
 
