@@ -87,6 +87,24 @@ about 1,100 that copy, some 59 MB of title memory a frame. Cutting that needs th
 title memory where it is (no copy), the redesign the memory model calls for. `VICTORY_PORT_CONSTANTS=1`
 places nothing today ("not one stretch of a section").
 
+### Step 2b (2026-12-01): which memory the refreshes copy
+
+`VICTORY_REFRESH_TELL=1`: 45.8 MB a frame over 950 host copies, and **one of them is 43 %:
+the title's 174 MB buffer at 0xb10000 (its ring of constants), 19.9 MB a frame in 11
+refreshes**. The next ones are 1 MB or less each.
+
+Renderer port 1 (`VICTORY_PORT_CONSTANTS`, `port.rs`) was made for exactly this buffer: the
+card reads it where the title has it, no copy. Here it is refused, "Scattered": the buffer is
+two views of one section in swapped order (0xb10000+27 MB = section offset 0x9e00000,
+0x2610000+147 MB = offset 0). xmem's `arrange` puts the pages in address order only when
+`VICTORY_PORT_CONSTANTS=1` is set for xmem too (it is off unset). But `xmem.rs` records that
+with it working the card read the ring over the bus: **2.6-3.3 fps against 18.5-18.9**. So in
+place in the PC's memory is a loss for this buffer.
+
+The other way round: the ring in the card's memory, written by the CPU through the BAR. This PC
+has Resizable BAR on (BAR1 8,192 MiB). Untested switches for it: `VICTORY_WC_BAR`,
+`VICTORY_SEND_BAR`, `VICTORY_WINDOWS_BAR_MB`. Next: read what they do and test them.
+
 ## Tried, no gain (do not repeat)
 
 | Switch | Result |
