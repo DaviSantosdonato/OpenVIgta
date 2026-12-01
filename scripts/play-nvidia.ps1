@@ -9,6 +9,9 @@
 #   .\scripts\play-nvidia.ps1 -Exe ... -FrameGen -ForceMfg   3x DLSS frame generation on an RTX 40 through MFG Unlocker (a mod)
 #   .\scripts\play-nvidia.ps1 -Exe ... -FgType fsr4 -FrameGen   AMD FSR 4 upscaling (quality) and FSR 4 frame generation (experimental)
 #   .\scripts\play-nvidia.ps1 -Exe ... -WarmUsed            warm pipelines seen in earlier runs, then exit
+#   .\scripts\play-nvidia.ps1 -Exe ... -WarmAll             the full preload with EVERY known pipeline (~83,000; an hour
+#                                                             or two, the driver's shader cache grows by GBs), then exit:
+#                                                             fewer freezes when a new place needs a pipeline in play
 #   .\scripts\play-nvidia.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #   .\scripts\play-nvidia.ps1 -Exe ... -Preload             every shader and pipeline made first, with a progress
 #                                                             window over the title's splash screen (-Splash <file or
@@ -67,6 +70,10 @@ param(
     [string]$Splash = '',
     [switch]$NoPreloadWindow,
     [switch]$WarmUsed,
+    # The full preload with every known pipeline (`victory preload --all`), then exit. A normal -Preload warms only
+    # the pipelines earlier runs drew with (some 2,400 of 83,500); every other one is compiled the first time a draw
+    # needs it, a freeze of 0.5 to 5 s (2026-12-01, RTX 5060 Ti). Optional: hours of CPU and GBs of driver cache.
+    [switch]$WarmAll,
     # What the F1 menu saved (victory-settings.txt) is left out: this call's options stand. For runs
     # that are compared with each other: a saved DLSS mode went over "-Dlss off" otherwise.
     [switch]$NoMenu,
@@ -409,6 +416,18 @@ try {
         }
         & $victory @warmArgs 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line }
         exit $LASTEXITCODE
+    }
+    if ($WarmAll) {
+        # With this start's switches, as the preload below (the translations depend on them).
+        Write-Host 'Full preload: every shader and EVERY known pipeline. An hour or more; stopped, it goes on next time.'
+        $began = Get-Date
+        & $victory preload ([IO.Path]::GetDirectoryName($Exe)) --all 2>&1 | ForEach-Object {
+            $line = "$_"; $writer.WriteLine("# preload --all: $line"); $line
+        }
+        $code = $LASTEXITCODE
+        $said = 'Full preload {0} after {1:N1} min.' -f $(if ($code -eq 0) { 'done' } else { "ended with code $code" }), ((Get-Date) - $began).TotalMinutes
+        $writer.WriteLine("# $said"); Write-Host $said
+        exit $code
     }
     if ($preload) {
         # With this start's switches (the translations depend on them); its lines go to the log too.
