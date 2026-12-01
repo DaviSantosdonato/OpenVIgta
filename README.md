@@ -8,6 +8,12 @@ Ryzen 5 9600X, 32 GB RAM, Windows 11).
 
 Discord Server: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 
+> 🙋 **Looking for testers with stronger PCs.** Every number here comes from one mid-range PC
+> (RTX 5060 Ti 8 GB on PCIe 4.0 x8, Ryzen 5 9600X, 32 GB RAM). Both the CPU and the card are near
+> their limit, so I need to see how the port runs on better hardware: a card with more memory
+> (12 GB or more, RTX 4070/4080/4090/5070/5080/5090), a faster CPU (more cores or X3D) or a full
+> PCIe x16 slot. Join the Discord and post your specs, the fps on the overlay and the log.
+
 **This repository contains no game files, code or assets.** You need your own
 copy. Not affiliated with or endorsed by the title's publisher.
 
