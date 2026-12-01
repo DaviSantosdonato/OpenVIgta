@@ -1,0 +1,52 @@
+# Plan: frame rate on 8 GB NVIDIA cards
+
+Measured on an RTX 5060 Ti 8 GB (PCIe 4.0 x8), Ryzen 5 9600X, Series S, DLSS Ultra
+Performance, native RT, standing at the start of free roam. Each step is measured, kept only if
+it beats the noise between identical runs, and written down here when it fails.
+
+## Where the frame goes (2026-12-01)
+
+Both sides are near full at about 23 fps (43 ms a frame):
+
+| Side | Time a frame | What |
+| --- | --- | --- |
+| Submitting thread (CPU) | ~34 ms, 100 % busy | refreshes of host copies 11, copies in the card's memory 7, write watch 4, the rest small |
+| Card | ~33-35 ms, ~90 % busy | the title's ~235 lists |
+
+### The card: many tiny jobs, each behind a wait
+
+- `VICTORY_CARD_METER_PIPELINES=1`: 38 ms in **1,495 pipeline bindings of 1,501 pipelines**. The
+  largest is 1.4 ms, most are 20-300 us. No single shader is the problem.
+- `VICTORY_BARRIER_STATS=1`, per frame: about **2,550 dispatches** (1,145 direct, 1,400
+  indirect), **2,550 `ResourceBarrier` calls**: 860 global UAV, 1,750 per-resource UAV,
+  2,500 transitions.
+- Of the title's 860 UAV waits: 68 needed, 11 provably redundant, **428 unknown** (bindings by
+  title address, dynamically indexed or placed views), 190 next to draws/copies, 134 at list ends.
+- 453 dispatches a frame run alone between two waits. At 640x360 each job is small, so the card
+  mostly fills and drains between waits.
+
+## Steps
+
+0. **Fair test.** `E:\XCL\ab-run.ps1`: same spawn, 90 s settle, 60 s measure, fps, CPU ms, card
+   ms and draws. Run the plain build three times to know the noise.
+1. **Card: fewer waits.**
+   - Find who makes the 1,750 per-resource UAV barriers and 2,500 transitions (the title or
+     the layer) and drop the layer's own that guard nothing.
+   - Resolve the 428 "unknown" waits: bindings by title address can be matched to the title
+     buffers' ranges, which the layer knows; a proven-redundant wait is dropped.
+   - Try `VICTORY_NARROW_BARRIERS` (place, groups, legacy, sync) one at a time.
+   - Goal: card time from ~34 to under 28 ms.
+2. **CPU: less syncing.** Skip refreshes of memory the title never writes after load; cheaper
+   write watch. Goal: submitting thread under 26 ms.
+3. **Stability.** 20-minute drive, watch card memory (fxceless freed empty RT pools after
+   running out at 13.6 min with their native RT).
+4. **Look.** Shadow blob, hair grain, dark forearm.
+
+## Tried, no gain (do not repeat)
+
+| Switch | Result |
+| --- | --- |
+| `VICTORY_RANGE_MEMO`, `VICTORY_REFRESH_FRONT`, `VICTORY_WIDE_THREADS=6` | no change |
+| `VICTORY_CARD_BUFFERS_MB=2048` (+ `VICTORY_TEXTURE_ROOM_PERCENT=70`) | all 3,420 title buffers (947 MB) were already on the card |
+| `VICTORY_CARD_WINDOWS_MB=768` | 770 MB of windows moved to the card, card time unchanged: the bus is not the limit |
+| `VICTORY_ASK_FIRST=1` + `VICTORY_OFF_LINE=1` | +3 %, kept |
