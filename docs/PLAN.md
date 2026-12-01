@@ -113,6 +113,22 @@ for the same reason (8-9 ms of filling against 3). The real gain needs the title
 ring where the card reads it, with no refresh at all: the title's own pages of that buffer
 backed by card memory, which the CPU must then never read back.
 
+### Step 3 (2026-12-01): the drops are pipelines compiled in play
+
+Over today's runs the frame-time lines show **4-5.4 s freezes in nearly every run** and
+600-800 ms drops: "a pass over the screen was waited for ... ms=5277", a pipeline made the
+first time a draw wants it (a different one each run), with the PC under 1 GB of free memory,
+where the memory guard lets driver compiles start one at a time.
+
+Why: the preload warms only **the pipelines used by earlier runs: 2,389 of the 83,561 in the
+book** ("Pipeline warm-up: only pipelines used by earlier runs (--all warms every known
+pipeline)"). Every other one is compiled in play. The book itself is complete (it stops
+growing because the title creates nothing new).
+
+Fix to try: `victory warm --all` once (81,000 more pipelines, about 1-2 hours on 12 threads,
+the driver's cache on C: grows, maybe 10-20 GB; it is 12 GB now). Then a long walk or drive
+and the count of in-play compiles and frames over 100 ms.
+
 ## Tried, no gain (do not repeat)
 
 | Switch | Result |
