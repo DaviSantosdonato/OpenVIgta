@@ -122,9 +122,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_NAN_SCRUB", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
-    // 默认跳过人脸重定位和热浪过程；启用人脸修复的启动器会只保留热浪跳过。
-    // Left out: the face-relocation compute and the heat-haze pass
-    ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
+    // Left out: the heat-haze pass (it smears with DLSS). The decal heap's defrag
+    // (02384a60fda6f2d0, "face relocation") runs: left out, faces flickered dark, and it
+    // costs under 0.4 ms of the card a frame now (VICTORY_PIPE_TIMES, 2026-12-02).
+    ("VICTORY_LEAVE_OUT", "731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators

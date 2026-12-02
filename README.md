@@ -46,7 +46,7 @@ Settings tested on the RTX 5060 Ti 8 GB (2026-12-02, native RT on, geometry shad
 | Series X | Balanced | 15-16 | 7.2 GB, over the 8 GB card's budget |
 | Series X | Quality | 13 (27 with frame gen 2x): looks best, stable | 7.9 GB, over the budget |
 
-Faces flicker dark with F1 > "Face relocation and heat haze" off: turn it on.
+Faces are clean by default now (F1 > "Face pass and heat haze": faces on, haze off).
 
 ## At a glance: PortWatch test (2026-12-01)
 
