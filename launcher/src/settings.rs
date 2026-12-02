@@ -13,8 +13,31 @@ const DEFAULT_GAME: &str = "";
 /// Seconds the game has been run through the launcher.
 pub static PLAYTIME: AtomicU64 = AtomicU64::new(0);
 
+/// Portable mode: the launcher sits in (or one folder below) an unzipped release, a folder with
+/// `target\release\victory.exe` and `scripts\play-nvidia.ps1`. Everything then lives there and in
+/// %LOCALAPPDATA%\LNX-VI, and nothing of the LNX PC's own layout (E:\XCL) is used.
+pub fn portable() -> Option<&'static Path> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let found = [Some(dir), dir.parent()].into_iter().flatten().find(|d| {
+            d.join(r"target\release\victory.exe").exists() && d.join(r"scripts\play-nvidia.ps1").exists()
+        });
+        found.map(Path::to_path_buf)
+    })
+    .as_deref()
+}
+
 fn home(file: &str) -> PathBuf {
-    Path::new(HOME).join(file)
+    match portable() {
+        Some(_) => {
+            let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LNX-VI");
+            let _ = std::fs::create_dir_all(&dir);
+            dir.join(file)
+        }
+        None => Path::new(HOME).join(file),
+    }
 }
 
 #[derive(Clone, Default)]
@@ -27,7 +50,7 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Config {
-        let mut c = Config { game_dir: DEFAULT_GAME.into(), launch_args: String::new(), name: "Player".into(), auto_update: true };
+        let mut c = Config { game_dir: DEFAULT_GAME.into(), launch_args: String::new(), name: "Player".into(), auto_update: portable().is_none() };
         if let Ok(t) = std::fs::read_to_string(home("launcher.cfg")) {
             for line in t.lines() {
                 if let Some((k, v)) = line.split_once('=') {
@@ -114,7 +137,11 @@ fn signature(path: &Path, size: u64) -> u64 {
 /// The game files as they are on the LNX reference PC: `path<TAB>size<TAB>sha256`, one per line.
 /// Made with `launcher --make-reference`; a folder that differs in any way (other version, a fake,
 /// a changed or extra file) does not pass VERIFY.
+#[cfg(not(feature = "public"))]
 const REFERENCE: &str = include_str!("../reference.txt");
+/// Public builds carry no reference (it stays on the LNX PC): VERIFY says it is not available.
+#[cfg(feature = "public")]
+const REFERENCE: &str = "";
 const WHOLE_BELOW: u64 = 256 << 20;
 
 /// SHA-256 of the whole file under 256 MB; above that, of its size and 16 slices of 1 MB spread
@@ -203,6 +230,11 @@ fn write_snapshot(dir: &Path, entries: &[Entry]) {
 pub fn verify_job(dir: PathBuf, job: SharedJob, ctx: egui::Context) {
     std::thread::spawn(move || {
         job.lock().unwrap().running = true;
+        if REFERENCE.is_empty() {
+            say(&job, &ctx, "Not available in this build. The game exe is found if the folder holds game_scarlett_master.exe.");
+            job.lock().unwrap().running = false;
+            return;
+        }
         if !dir.is_dir() {
             say(&job, &ctx, "The game folder was not found. Set it with BROWSE.");
             job.lock().unwrap().running = false;
@@ -277,6 +309,9 @@ fn patch_scripts(old: &str, new: &str) -> usize {
     let backups = home("script_backups");
     let _ = std::fs::create_dir_all(&backups);
     let mut n = 0;
+    if portable().is_some() {
+        return 0;
+    }
     let Ok(rd) = std::fs::read_dir(XCL) else { return 0 };
     for e in rd.flatten() {
         let p = e.path();
@@ -394,6 +429,9 @@ pub fn update_job(out: Arc<Mutex<String>>, ctx: egui::Context) {
         };
         let run = |prog: &str, args: &[&str]| Command::new(prog).args(args).current_dir(PORT_DIR).creation_flags(0x0800_0000).output();
         let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if portable().is_some() {
+            return set("Updates: download the newest release from github.com/Linox-IDK/LNX-victory/releases".into());
+        }
         set("Checking LNX-victory for updates…".into());
         let branch = run("git", &["branch", "--show-current"]).map(|o| text(&o)).unwrap_or_default();
         if branch.is_empty() {
@@ -640,7 +678,7 @@ impl App {
                 }
                 self.row(ui, x0, x1, top + 44.0, "Logs", "Open the folder with the emulator's run logs");
                 if ghost(ui, x1, top + 66.0, "OPEN", true).1 {
-                    let _ = Command::new("explorer.exe").arg(r"E:\XCL\logs").spawn();
+                    let _ = Command::new("explorer.exe").arg(if portable().is_some() { PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join(r"victory\logs") } else { PathBuf::from(r"E:\XCL\logs") }).spawn();
                 }
                 self.row(ui, x0, x1, top + 88.0, "Shader cache", "Warm it with the same switches as the chosen profile, with the game closed");
                 if ghost(ui, x1, top + 110.0, "WARM CACHE", true).1 {

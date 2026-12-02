@@ -1,4 +1,4 @@
-// Local launcher (not part of any repo). Layout: dark library sidebar, big PLAY, GAMES / SETTINGS.
+﻿// Local launcher (not part of any repo). Layout: dark library sidebar, big PLAY, GAMES / SETTINGS.
 // Profiles come from profiles.txt next to the exe, one per line: name | script | args | warm script | warm args
 // Drop assets\background.png in to add art; nothing is drawn there until then.
 #![windows_subsystem = "windows"]
@@ -53,6 +53,34 @@ struct Profile {
     warm_args: String,
 }
 
+/// Profiles of a portable (release) launcher: the port's own `scripts\play-nvidia.ps1` with the
+/// settings tested on an 8 GB RTX card; the game's exe is added from the chosen game folder.
+fn portable_profiles() -> Vec<Profile> {
+    let p = |n: &str, a: &str| Profile { name: n.into(), script: r"scripts\play-nvidia.ps1".into(), args: a.into(), warm: String::new(), warm_args: String::new() };
+    vec![
+        p("Series S, DLSS Quality, frame gen (recommended)", "-SeriesS -Dlss quality -FrameGen -Preload"),
+        p("Series S, DLSS Balanced, frame gen (faster)", "-SeriesS -Dlss balanced -FrameGen -Preload"),
+        p("Series S, DLSS Quality, no frame gen", "-SeriesS -Dlss quality -Preload"),
+        p("Series X, DLSS Balanced, frame gen (12 GB+ cards)", "-Dlss balanced -FrameGen -Preload"),
+    ]
+}
+
+/// The folder scripts are found in and run from: the release folder, or E:\XCL on the LNX PC.
+fn script_root() -> PathBuf {
+    settings::portable().map_or_else(|| PathBuf::from(XCL), Path::to_path_buf)
+}
+
+/// The game's exe in its folder: the title's main exe, else the largest exe there.
+fn game_exe(dir: &Path) -> Option<PathBuf> {
+    let main = dir.join("game_scarlett_master.exe");
+    if main.exists() {
+        return Some(main);
+    }
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+        .max_by_key(|p| p.metadata().map(|m| m.len()).unwrap_or(0))
+}
+
 fn default_profiles() -> Vec<Profile> {
     let p = |n: &str, s: &str, a: &str, w: &str, wa: &str| Profile {
         name: n.into(),
@@ -91,6 +119,9 @@ fn detected_ports() -> Vec<Profile> {
 }
 
 fn load_profiles(dir: &Path) -> Vec<Profile> {
+    if settings::portable().is_some() {
+        return portable_profiles();
+    }
     let mut all = load_listed_profiles(dir);
     all.extend(detected_ports());
     all
@@ -333,13 +364,27 @@ impl App {
     }
 
     fn run_script(&mut self, script: &str, args: &str) {
-        let path = Path::new(XCL).join(script);
+        let path = script_root().join(script);
         if !path.exists() {
             self.status = format!("Missing: {}", path.display());
             return;
         }
+        let exe = if settings::portable().is_some() {
+            match game_exe(Path::new(&self.cfg.game_dir)) {
+                Some(e) => Some(e),
+                None => {
+                    self.status = "Pick the game folder first: SETTINGS > game location > BROWSE".into();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&path);
+        if let Some(e) = &exe {
+            cmd.arg("-Exe").arg(e);
+        }
         for a in args.split_whitespace() {
             cmd.arg(a);
         }
@@ -348,7 +393,7 @@ impl App {
                 cmd.env(k, v);
             }
         }
-        cmd.current_dir(XCL).creation_flags(CREATE_NEW_CONSOLE);
+        cmd.current_dir(script_root()).creation_flags(CREATE_NEW_CONSOLE);
         self.status = match cmd.spawn() {
             Ok(c) => {
                 track(c);
@@ -918,8 +963,12 @@ impl eframe::App for App {
                 }
                 self.draw_progress(ui, full, x + 205.0 + 78.0);
                 let br = egui::Rect::from_min_size(egui::pos2(x, 285.0), Vec2::new(205.0, 50.0));
-                let script_ok = Path::new(XCL).join(&self.profiles[self.chosen].script).exists();
-                let available = (Path::new(EMULATOR).exists() || Path::new(FOX_EMULATOR).exists()) && script_ok;
+                let script_ok = script_root().join(&self.profiles[self.chosen].script).exists();
+                let available = script_ok
+                    && match settings::portable() {
+                        Some(root) => root.join(r"target\release\victory.exe").exists(),
+                        None => Path::new(EMULATOR).exists() || Path::new(FOX_EMULATOR).exists(),
+                    };
                 let label = if available { "PLAY" } else { "UNAVAILABLE" };
                 let size = if available { 14.0 } else { 13.0 };
                 let clicked = ui.scope_builder(egui::UiBuilder::new().max_rect(br), |ui| pill_sized(ui, label, size, available, 205.0)).inner.clicked();
