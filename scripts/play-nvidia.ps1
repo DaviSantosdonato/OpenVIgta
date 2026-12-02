@@ -104,10 +104,10 @@ if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
     }
 }
 $fpsWanted = $Fps
-if ($menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
+if ($menu.Contains('VICTORY_MENU_CONSOLE') -and -not $PSBoundParameters.ContainsKey('SeriesS')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($menu['VICTORY_MENU_RES'] -in '1440', '1080to1440', '4k') { $Res = $menu['VICTORY_MENU_RES'] }
 $hasSavedDlss = $menu['VICTORY_MENU_DLSS'] -in 'off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance'
-if ($hasSavedDlss) { $Dlss = $menu['VICTORY_MENU_DLSS'] }
+if ($hasSavedDlss -and -not $PSBoundParameters.ContainsKey('Dlss')) { $Dlss = $menu['VICTORY_MENU_DLSS'] }
 $timesWanted = $FrameGenX
 if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
     # 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
