@@ -196,7 +196,7 @@ A tree of other people's work with a little on top; the history is kept.
 | **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak | the loader, runtime services, Direct3D 12 back end and shader recompiler |
 | **[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** by trustno1-coder (base) | the preload and its window, pipeline book, DLSS and frame generation through Streamline, FSR 3 frame generation, F1 menu |
 | **[Yorivel's native DXR](https://github.com/Yorivel/VIctory-NVIDIA/tree/native-rt-wip)** | ray tracing on the RT cores: about twice the frame rate of the console walk |
-| **[fxceless](https://github.com/fxceless/victory-gta6)** | the console's ray tracing on by default, water light, builder fixes |
+| **fxceless** | the console's ray tracing on by default, water light, builder fixes |
 | **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab (and avatarmanz, codec-d/cool_fox, DexNom, Belobug, Zettrox, VItoriaBr) | exact NVIDIA max/min/med3, faster lighting, particle emitters |
 | **ReVIctory** | geometry shader translation |
 | **LNX (this fork)** | memory resident at creation (no 8 GB stalls), the preload finishing before the game, 8 GB texture settings, the LNX-VI launcher |
