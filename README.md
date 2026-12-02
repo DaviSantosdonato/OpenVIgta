@@ -24,15 +24,14 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 A ready `victory.exe` is on the [Releases](https://github.com/Linox-IDK/LNX-victory/releases) page.
 It holds the port only: **no game files** (use your own copy) and **no NVIDIA DLLs**.
 
-1. Unzip the release anywhere.
-2. For DLSS and frame gen, get the [NVIDIA Streamline SDK](https://github.com/NVIDIAGameWorks/Streamline/releases)
-   (v2.14.16) and point `VICTORY_STREAMLINE_DIR` at its `bin\x64` folder.
-3. In PowerShell, in the unzipped folder:
+1. Unzip the release anywhere and open **`LNX-VI.exe`**.
+2. It asks for your game folder once, and offers **GET DLSS FILES** (NVIDIA's files, about 70 MB, once).
+3. Press **PLAY**. The first profile is picked for your card (RTX 20 to 50): ray tracing, DLSS mode and
+   frame gen set for it.
+4. Crash or bug? Press **COPY LOG**: it saves one report (your user name taken out) to send on the Discord.
+5. New version out? SETTINGS > the game > **UPDATE** downloads it and restarts the launcher.
 
-```powershell
-$env:VICTORY_STREAMLINE_DIR = '<streamline>\bin\x64'
-.\scripts\play-nvidia.ps1 -Exe '<your game folder>\<game exe>' -SeriesS -Dlss quality -FrameGen -Preload
-```
+By hand instead: see [Recommended settings for 8 GB cards](#recommended-settings-for-8-gb-cards).
 
 The first start translates the shaders and builds the pipelines (long, once). Logs are in
 `%LOCALAPPDATA%\victory\logs`: post them on the Discord when something breaks.
@@ -153,25 +152,33 @@ of title memory on the card: 770 MB moved, the card's time stayed at 35 ms). Bef
 
 ## Recommended settings for 8 GB cards
 
+**Easiest: the LNX-VI launcher** (in the release zip) picks these for your card (every RTX 20 to
+50) and turns them on for you.
+
+By hand, the switches go **in `-More`**. `play-nvidia.ps1` clears every `$env:VICTORY_...` left in
+the window before it starts, so setting them with `$env:` first does nothing (ray tracing stays
+off and the light looks flat and pale). Paste this whole block in one PowerShell window, in the
+unzipped folder, with your own game path:
+
 ```powershell
-$env:VICTORY_BVH_BUILDER = '1'            # the title's ray tracing on
-$env:VICTORY_BVH_NATIVE = '1'             # ... built as DXR on the RT cores
-$env:VICTORY_RT_NATIVE_TRACE = '3'        # ... traced with ray queries
-$env:VICTORY_BVH_CONSOLE = '0'            # ... the console builder off
-$env:VICTORY_FILL_TITLE = '1'; $env:VICTORY_PLACED_READS = '1'; $env:VICTORY_RELAXED_CAST = '0'
-$env:VICTORY_ASK_FIRST = '1'; $env:VICTORY_OFF_LINE = '1'   # +3% (less submit work)
-$env:VICTORY_DLSS_PRESET = 'l'            # NVIDIA's Ultra Performance model
-$env:VICTORY_WATER_LIGHT = '1'
-$env:VICTORY_RESIDENT_AT_CREATE = '1'     # no residency stalls
-$env:VICTORY_LEVELS_ON_DEMAND = '0'       # small textures instead of white ones when memory is full
-$env:VICTORY_TEXTURE_ROOM_PERCENT = '85'  # 90 with frame gen went past the budget on 8 GB
-$env:VICTORY_PIPELINE_WORKERS = '4'       # keeps RAM in check while shaders compile in game
-$env:VICTORY_PRELOAD_JOBS = [Environment]::ProcessorCount   # preload on every thread
-.\scripts\play-nvidia.ps1 -Exe <your game folder>\<game exe> -SeriesS -Dlss ultra-performance -Preload
+$rt = @{
+    VICTORY_BVH_BUILDER = '1'            # the title's ray tracing on
+    VICTORY_BVH_NATIVE = '1'             # ... built as DXR on the RT cores
+    VICTORY_RT_NATIVE_TRACE = '3'        # ... traced with ray queries
+    VICTORY_BVH_CONSOLE = '0'            # ... the console builder off
+    VICTORY_FILL_TITLE = '1'; VICTORY_PLACED_READS = '1'; VICTORY_RELAXED_CAST = '0'
+    VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1'   # +3% (less submit work)
+    VICTORY_DLSS_PRESET = 'k'
+    VICTORY_WATER_LIGHT = '1'
+    VICTORY_RESIDENT_AT_CREATE = '1'     # no residency stalls
+    VICTORY_LEVELS_ON_DEMAND = '0'       # small textures instead of white ones when memory is full
+}
+.\scripts\play-nvidia.ps1 -Exe 'D:\your\game\game_scarlett_master.exe' -SeriesS -Dlss balanced -FrameGen -Preload -More $rt
 ```
 
-Series S with DLSS Ultra Performance gives the best frame rate so far. Use frame gen 2x on
-RTX 40/50. Use `-FgType fsr4` on older cards.
+The log's first line lists the switches the game got: `VICTORY_BVH_BUILDER=1` must be in it.
+Series S with DLSS Balanced: 22-23 fps on the RTX 5060 Ti (45 with frame gen 2x). Frame gen
+needs an RTX 40/50: leave `-FrameGen` out on RTX 20/30. Use `-FgType fsr4` on older cards.
 
 ## Precompiling with a visible window (preload)
 

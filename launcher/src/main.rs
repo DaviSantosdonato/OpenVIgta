@@ -7,7 +7,9 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Textur
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+mod card;
 mod settings;
+mod update;
 use settings::*;
 
 /// The game's name, read from its own MicrosoftGame.Config (nothing of the game is in this source).
@@ -64,12 +66,23 @@ fn portable_profiles() -> Vec<Profile> {
         warm: r"scripts\play-nvidia.ps1".into(),
         warm_args: format!("{} -WarmAll", a.replace(" -Preload", "")),
     };
-    vec![
-        p("Series S, DLSS Quality, frame gen (recommended)", "-SeriesS -Dlss quality -FrameGen -Preload"),
-        p("Series S, DLSS Balanced, frame gen (faster)", "-SeriesS -Dlss balanced -FrameGen -Preload"),
-        p("Series S, DLSS Quality, no frame gen", "-SeriesS -Dlss quality -Preload"),
-        p("Series X, DLSS Balanced, frame gen (12 GB+ cards)", "-Dlss balanced -FrameGen -Preload"),
-    ]
+    // First the settings picked for this card (RTX 20 to 50); then fixed ones to try by hand, all with the look
+    // fixes and ray tracing on (switches given with -More: play-nvidia.ps1 clears VICTORY_* left in the window).
+    let more = format!("-More {},{}", card::LOOK, card::RT);
+    let mut out = Vec::new();
+    if let Some(pr) = card::detect().as_ref().and_then(card::preset) {
+        out.push(p(&pr.label, &pr.args));
+    }
+    for (n, a) in [
+        ("Series S, DLSS Ultra Performance, RT, frame gen (8 GB cards)", "-SeriesS -Dlss ultraperformance -FrameGen -Preload"),
+        ("Series S, DLSS Quality, RT, frame gen", "-SeriesS -Dlss quality -FrameGen -Preload"),
+        ("Series S, DLSS Balanced, RT, frame gen (faster)", "-SeriesS -Dlss balanced -FrameGen -Preload"),
+        ("Series S, DLSS Performance, RT, no frame gen (RTX 20/30)", "-SeriesS -Dlss performance -Preload"),
+        ("Series X, DLSS Balanced, RT, frame gen (12 GB+ cards)", "-Dlss balanced -FrameGen -Preload"),
+    ] {
+        out.push(p(n, &format!("{a} {more}")));
+    }
+    out
 }
 
 /// The folder scripts are found in and run from: the release folder, or E:\XCL on the LNX PC.
@@ -295,6 +308,10 @@ struct App {
     page: usize,
     confirm_move: Option<PathBuf>,
     update: std::sync::Arc<std::sync::Mutex<String>>,
+    /// the note for the card's own settings (portable mode), shown under the profile line
+    card_note: Option<String>,
+    /// UPDATE in the game's settings
+    port_update: update::Shared,
 }
 
 impl App {
@@ -317,10 +334,11 @@ impl App {
         let load = |name: &str, tex: &str, w: f32, sharpen: bool| {
             find(name).and_then(|p| std::fs::read(p).ok()).and_then(|b| crisp(ctx, tex, &b, w, sharpen))
         };
-        // the sidebar mark is the same picture as the app icon
-        let logo = load("icon.png", "logo", 32.0, false);
-        let title_img = load("title.png", "title", 232.0, false);
-        let game_icon = from_game("xbs_logo_150.png", "gameicon", 26.0, false).or_else(|| load("gameicon.png", "gameicon", 26.0, false));
+        // The art is the game's own (its package pictures, the same file names in every copy of the game): none is
+        // shipped with the launcher, and none is drawn until the game folder is known.
+        // the sidebar mark: the launcher's icon where one is beside it, else the game's own logo
+        let logo = load("icon.png", "logo", 32.0, false).or_else(|| from_game("xbs_logo_150.png", "logo", 32.0, false));
+        let game_icon = from_game("xbs_logo_150.png", "gameicon", 26.0, false);
         let pfp = load("pfp.png", "pfp", 30.0, false);
         let extra: Vec<Extra> = EXTRA_GAMES
             .iter()
@@ -338,8 +356,8 @@ impl App {
         // the art is only ~600 px wide, so it is enlarged once with Lanczos and lightly sharpened
         let splash = from_game("xbs_splash.png", "background", 1600.0 / ctx.pixels_per_point(), false);
         // The splash has the title in it: no second one drawn over it.
-        let title_img = if splash.is_some() { None } else { title_img };
-        let background = splash.or_else(|| load("background.png", "background", 1600.0 / ctx.pixels_per_point(), true));
+        let title_img: Option<TextureHandle> = None;
+        let background = splash;
         let profiles = if exe_dir.join("profiles.txt").exists() { load_profiles(&exe_dir) } else { load_profiles(&home) };
         let mut fonts = egui::FontDefinitions::default();
         for (key, file) in [("arial", "arial.ttf"), ("arialbd", "arialbd.ttf")] {
@@ -367,7 +385,13 @@ impl App {
         if cfg.auto_update {
             update_job(update.clone(), cc.egui_ctx.clone());
         }
-        App { collapsed: std::env::var_os("LAUNCHER_COLLAPSED").is_some(), menu: std::env::var_os("LAUNCHER_MENU").is_some(), opener: [egui::Rect::NOTHING; 2], cfg, job: Default::default(), page: 4, confirm_move: None, update, logo, title_img, game_icon, pfp, extra, game: 0, progress: Progress::load(&[exe_dir.clone(), home.clone()]), background, profiles, chosen: 0, tab: if std::env::var_os("LAUNCHER_TAB").is_some() { Tab::Settings } else { Tab::Games }, status: String::new() }
+        // a release install looks for a newer release at start (nothing is downloaded until UPDATE is pressed)
+        let port_update = update::Shared::default();
+        if let Some(root) = settings::portable() {
+            update::check(root.to_path_buf(), port_update.clone(), cc.egui_ctx.clone());
+            update::start_menu();
+        }
+        App { collapsed: std::env::var_os("LAUNCHER_COLLAPSED").is_some(), menu: std::env::var_os("LAUNCHER_MENU").is_some(), opener: [egui::Rect::NOTHING; 2], cfg, job: Default::default(), page: 4, confirm_move: None, update, port_update, card_note: card::detect().as_ref().and_then(card::preset).map(|p| p.note), logo, title_img, game_icon, pfp, extra, game: 0, progress: Progress::load(&[exe_dir.clone(), home.clone()]), background, profiles, chosen: 0, tab: if std::env::var_os("LAUNCHER_TAB").is_some() { Tab::Settings } else { Tab::Games }, status: String::new() }
     }
 
     fn run_script(&mut self, script: &str, args: &str) {
@@ -380,8 +404,13 @@ impl App {
             match game_exe(Path::new(&self.cfg.game_dir)) {
                 Some(e) => Some(e),
                 None => {
-                    self.status = "Pick the game folder first: SETTINGS > game location > BROWSE".into();
-                    return;
+                    if !self.pick_game_folder() {
+                        return;
+                    }
+                    match game_exe(Path::new(&self.cfg.game_dir)) {
+                        Some(e) => Some(e),
+                        None => return,
+                    }
                 }
             }
         } else {
@@ -392,14 +421,40 @@ impl App {
         if let Some(e) = &exe {
             cmd.arg("-Exe").arg(e);
         }
-        for a in args.split_whitespace() {
-            cmd.arg(a);
-        }
-        for kv in self.cfg.launch_args.split_whitespace() {
-            if let Some((k, v)) = kv.split_once('=') {
+        // Launch arguments (SETTINGS): "-Name" words go to the script after the profile's (-WarmAll, -NoFG, ...);
+        // NAME=VALUE pairs are set in its environment, and a VICTORY_ switch also goes into -More, since
+        // play-nvidia.ps1 clears the VICTORY_ switches it finds in its environment (paths it keeps).
+        const KEPT: [&str; 10] = ["VICTORY_MENU_PAD", "VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CONFIG", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_STREAMLINE_DIR", "VICTORY_FIDELITYFX_DIR", "VICTORY_LOG"];
+        let mut words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+        let mut extra_more = Vec::new();
+        for w in self.cfg.launch_args.split_whitespace() {
+            if let Some((k, v)) = w.split_once('=') {
                 cmd.env(k, v);
+                if k.starts_with("VICTORY_") && !KEPT.contains(&k) {
+                    extra_more.push(w.to_string());
+                }
+            } else if w.starts_with('-') && !words.iter().any(|a| a.eq_ignore_ascii_case(w)) {
+                words.push(w.to_string());
             }
         }
+        if !extra_more.is_empty() {
+            // into the profile's -More list (later pairs win there), or a -More of their own
+            match words.iter().position(|a| a.eq_ignore_ascii_case("-More")) {
+                Some(i) if i + 1 < words.len() => words[i + 1] = format!("{},{}", words[i + 1], extra_more.join(",")),
+                _ => {
+                    words.push("-More".into());
+                    words.push(extra_more.join(","));
+                }
+            }
+        }
+        // -WarmAll builds every pipeline and exits; -Preload beside it is not needed
+        if words.iter().any(|a| a.eq_ignore_ascii_case("-WarmAll")) {
+            words.retain(|a| !a.eq_ignore_ascii_case("-Preload"));
+        }
+        for a in &words {
+            cmd.arg(a);
+        }
+        let args = words.join(" ");
         cmd.current_dir(script_root()).creation_flags(CREATE_NEW_CONSOLE);
         self.status = match cmd.spawn() {
             Ok(c) => {
@@ -409,6 +464,59 @@ impl App {
             Err(e) => format!("Could not start {script}: {e}"),
         };
     }
+}
+
+impl App {
+    /// Asks for the game folder (the one with game_scarlett_master.exe) and keeps it. True when one was kept.
+    fn pick_game_folder(&mut self) -> bool {
+        let Some(d) = rfd::FileDialog::new().set_title("Pick your game folder (the one with game_scarlett_master.exe)").pick_folder() else {
+            self.status = "No folder picked. PLAY asks again.".into();
+            return false;
+        };
+        if game_exe(&d).is_none() {
+            self.status = format!("No game .exe in {}. Pick the folder that has game_scarlett_master.exe in it.", d.display());
+            return false;
+        }
+        let first = game_exe(Path::new(&self.cfg.game_dir)).is_none();
+        self.cfg.game_dir = d.to_string_lossy().into_owned();
+        self.cfg.save();
+        self.status = "Game folder kept. Press PLAY.".into();
+        // the game's name and art are read at start: started again once, so they show now
+        if first {
+            if let Ok(me) = std::env::current_exe() {
+                if Command::new(&me).current_dir(me.parent().unwrap_or(Path::new("."))).spawn().is_ok() {
+                    std::process::exit(0);
+                }
+            }
+        }
+        true
+    }
+
+    /// COPY LOG: the help report to the clipboard and a file on the Desktop.
+    fn copy_report(&mut self, ctx: &egui::Context) {
+        let p = &self.profiles[self.chosen];
+        let ended = settings::RUN_ENDED.load(std::sync::atomic::Ordering::Relaxed);
+        let code = ended.then(|| settings::LAST_EXIT.load(std::sync::atomic::Ordering::Relaxed));
+        let (text, file) = card::report(&p.name, &p.args, code);
+        ctx.copy_text(text);
+        self.status = match file {
+            Some(f) => {
+                let _ = Command::new("explorer.exe").arg("/select,").arg(&f).spawn();
+                format!("Report copied, and saved as {}. Send that file to the LNX team.", f.display())
+            }
+            None => "Report copied to the clipboard: paste it in a text file and send it to the LNX team.".into(),
+        };
+    }
+}
+
+/// Text wrapped to the column left of the progress panel (270 px), its top at `at`; gives the height it took + 6.
+fn wrapped(ui: &egui::Ui, at: egui::Pos2, text: impl Into<String>, font: FontId, color: Color32) -> f32 {
+    let g = ui.painter().layout(text.into(), font, color, 270.0);
+    let h = g.size().y;
+    // a dark backing, as the progress panel has, so the text reads on light art
+    ui.painter().rect_filled(egui::Rect::from_min_size(at, g.size()).expand2(Vec2::new(7.0, 4.0)), CornerRadius::same(5), Color32::from_black_alpha(185));
+    ui.painter().galley(at, g, color);
+    h + 12.0
 }
 
 fn bold(size: f32) -> FontId {
@@ -576,7 +684,12 @@ impl Progress {
             fps: 0.0,
             stability: 0.0,
         };
-        let text = dirs.iter().find_map(|d| std::fs::read_to_string(d.join("progress.txt")).ok()).unwrap_or_default();
+        // a progress.txt beside the exe (or in the LNX folder) wins; else the one built in, so a release zip without
+        // the file still shows where the build stands
+        let text = dirs
+            .iter()
+            .find_map(|d| std::fs::read_to_string(d.join("progress.txt")).ok())
+            .unwrap_or_else(|| include_str!("../progress.txt").to_string());
         for line in text.lines() {
             let line = line.trim();
             if line.starts_with('#') {
@@ -993,11 +1106,18 @@ impl eframe::App for App {
                     ui.painter().circle_filled(kb.center() + Vec2::new(0.0, dy), 2.2, Color32::from_rgb(24, 24, 26));
                 }
                 // the profile line, with a small arrow
-                let pl = format!("Profile: {}", self.profiles[self.chosen].name);
+                // cut to stay left of the progress panel; the full name is in the list
+                let full_name = &self.profiles[self.chosen].name;
+                let pl = if full_name.chars().count() > 40 {
+                    format!("Profile: {}…", full_name.chars().take(39).collect::<String>())
+                } else {
+                    format!("Profile: {full_name}")
+                };
                 let pg = ui.painter().layout_no_wrap(pl, FontId::proportional(11.5), Color32::from_rgb(240, 235, 230));
                 let pr = egui::Rect::from_min_size(egui::pos2(x + 2.0, 346.0), Vec2::new(pg.size().x + 26.0, 22.0));
                 let presp = ui.interact(pr, egui::Id::new("profile-line"), egui::Sense::click());
                 let tint = if presp.hovered() { Color32::WHITE } else { Color32::from_rgb(240, 235, 230) };
+                ui.painter().rect_filled(pr.expand2(Vec2::new(6.0, 1.0)), CornerRadius::same(5), Color32::from_black_alpha(185));
                 ui.painter().galley(egui::pos2(x + 2.0, 357.0 - pg.size().y / 2.0), pg.clone(), tint);
                 let ac = egui::pos2(pr.min.x + pg.size().x + 14.0, 357.0);
                 let ast = Stroke::new(1.4, tint);
@@ -1007,6 +1127,57 @@ impl eframe::App for App {
                     self.menu = !self.menu;
                 }
                 self.opener = [kb, pr];
+                // ---- help: game folder, card note, crash notice, COPY LOG ----
+                let ink = Color32::from_rgb(240, 235, 230);
+                let mut hy = 384.0;
+                let portable = settings::portable().is_some();
+                if portable && game_exe(Path::new(&self.cfg.game_dir)).is_none() {
+                    hy += wrapped(ui, egui::pos2(x + 2.0, hy), "Step 1: show the launcher your game folder (the one with game_scarlett_master.exe).", bold(11.5), ORANGE);
+                    let fb = egui::Rect::from_min_size(egui::pos2(x, hy), Vec2::new(205.0, 50.0));
+                    if ui.scope_builder(egui::UiBuilder::new().max_rect(fb), |ui| pill_sized(ui, "PICK GAME FOLDER", 12.0, true, 205.0)).inner.clicked() {
+                        self.pick_game_folder();
+                    }
+                    hy += 62.0;
+                } else if portable {
+                    let root = settings::portable().map(Path::to_path_buf).unwrap_or_default();
+                    if !card::has_dlss_files(&root) && root.join("Get-NVIDIA-DLSS.cmd").exists() {
+                        hy += wrapped(ui, egui::pos2(x + 2.0, hy), "Step 2: DLSS and frame gen need NVIDIA's files (about 70 MB, from NVIDIA, once).", bold(11.5), ORANGE);
+                        let db = egui::Rect::from_min_size(egui::pos2(x, hy), Vec2::new(205.0, 50.0));
+                        if ui.scope_builder(egui::UiBuilder::new().max_rect(db), |ui| pill_sized(ui, "GET DLSS FILES", 12.0, true, 205.0)).inner.clicked() {
+                            let r = Command::new("cmd.exe").args(["/c", "Get-NVIDIA-DLSS.cmd"]).current_dir(&root).creation_flags(CREATE_NEW_CONSOLE).spawn();
+                            self.status = match r {
+                                Ok(_) => "Getting NVIDIA's files in the black window. When it says done, press PLAY.".into(),
+                                Err(e) => format!("Could not start Get-NVIDIA-DLSS.cmd: {e}"),
+                            };
+                        }
+                        hy += 62.0;
+                    }
+                    match (&self.card_note, self.chosen) {
+                        (Some(n), 0) => {
+                            hy += wrapped(ui, egui::pos2(x + 2.0, hy), n, FontId::proportional(11.0), ink);
+                        }
+                        (None, _) => {
+                            hy += wrapped(ui, egui::pos2(x + 2.0, hy), "No RTX 20-50 card found: settings for it come later. These profiles may not run.", FontId::proportional(11.0), ORANGE);
+                        }
+                        _ => {}
+                    }
+                }
+                let ended = settings::RUN_ENDED.load(std::sync::atomic::Ordering::Relaxed);
+                let code = settings::LAST_EXIT.load(std::sync::atomic::Ordering::Relaxed);
+                if ended {
+                    let msg = if code == 0 {
+                        "Game closed. If it crashed or froze, press COPY LOG and send the file.".to_string()
+                    } else {
+                        format!("The game stopped with an error (code {code}). Press COPY LOG and send the file to the LNX team.")
+                    };
+                    hy += wrapped(ui, egui::pos2(x + 2.0, hy), msg, bold(11.5), if code == 0 { ink } else { ORANGE });
+                }
+                let lb = egui::Rect::from_min_size(egui::pos2(x, hy), Vec2::new(150.0, 50.0));
+                if ui.scope_builder(egui::UiBuilder::new().max_rect(lb), |ui| pill_sized(ui, "COPY LOG", 12.0, true, 150.0)).inner.clicked() {
+                    let ctx = ui.ctx().clone();
+                    self.copy_report(&ctx);
+                }
+                wrapped(ui, egui::pos2(x + 2.0, hy + 58.0), "Problem? This saves a report (no personal info) to send for help.", FontId::proportional(11.0), ink);
                 self.profile_menu(ui, egui::pos2(x, 372.0));
             }
             Tab::UpdateLog => update_log(ui, egui::Rect::from_min_max(egui::pos2(side + 46.0, 100.0), egui::pos2(w - 40.0, h - 44.0))),

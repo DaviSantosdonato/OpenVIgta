@@ -1,4 +1,12 @@
 # LNX-VI update log, newest first. "## date | tag | title", then "- " lines.
+## 2026-12-02 | v0.2-test | Easier for testers
+- Settings picked for your card: every RTX 20, 30, 40 and 50 (older cards later)
+- Ray tracing and the look fixes really turn on now (v0.1's profiles left RT off: flat, pale light)
+- Asks for your game folder on first start; a button fetches the DLSS files
+- COPY LOG: one report (no personal info) to send when it crashes
+- UPDATE in the game's settings: newest version downloaded (or pulled and built), launcher restarted
+- Help text on dark panels, readable on any art
+- PortWatch panel updated to today's values, built into the launcher
 ## 2026-12-02 | v0.1-test | First download, launcher included
 - Prebuilt release: unzip, pick your game folder, press PLAY (no Rust, no build)
 - Geometry shaders translate: 25,984 of 25,985 shaders (port of ReVIctory's work)

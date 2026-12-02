@@ -77,10 +77,20 @@ impl Config {
 }
 
 /// Counts the time a launched script runs, and keeps the total.
+/// How the last run started from the launcher ended: its exit code, and whether one has ended since PLAY.
+pub static LAST_EXIT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static RUN_ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn track(mut child: std::process::Child) {
+    RUN_ENDED.store(false, Ordering::Relaxed);
+    RUNNING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        LAST_EXIT.store(i64::from(code), Ordering::Relaxed);
+        RUNNING.store(false, Ordering::Relaxed);
+        RUN_ENDED.store(true, Ordering::Relaxed);
         let total = PLAYTIME.fetch_add(t0.elapsed().as_secs(), Ordering::Relaxed) + t0.elapsed().as_secs();
         let _ = std::fs::write(home("playtime.txt"), total.to_string());
     });
@@ -430,7 +440,7 @@ pub fn update_job(out: Arc<Mutex<String>>, ctx: egui::Context) {
         let run = |prog: &str, args: &[&str]| Command::new(prog).args(args).current_dir(PORT_DIR).creation_flags(0x0800_0000).output();
         let text = |o: &std::process::Output| String::from_utf8_lossy(&o.stdout).trim().to_string();
         if portable().is_some() {
-            return set("Updates: download the newest release from github.com/Linox-IDK/LNX-victory/releases".into());
+            return set("Looks for a newer version at every start; UPDATE below installs it".into());
         }
         set("Checking LNX-victory for updates…".into());
         let branch = run("git", &["branch", "--show-current"]).map(|o| text(&o)).unwrap_or_default();
@@ -587,8 +597,19 @@ impl App {
                         update_job(self.update.clone(), ctx.clone());
                     }
                 }
-                self.row(ui, x0, x1, top + 44.0, "Enable cloud saves", "Saves stay on this PC. There is no cloud");
-                tick(ui, x1, top + 66.0, true, false);
+                // UPDATE: the newest LNX-victory (release zip, or source pulled and built), then a restart
+                let st = self.port_update.lock().unwrap().clone();
+                let line = if st.line.is_empty() { format!("This is {}. CHECK looks for a newer one", crate::update::RELEASE) } else { st.line.clone() };
+                self.row(ui, x0, x1, top + 44.0, "Update the port", &line);
+                let root = portable().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(PORT_DIR));
+                let label = if st.newer.is_some() { "UPDATE" } else { "CHECK" };
+                if ghost(ui, x1, top + 66.0, label, !st.busy && !running).1 {
+                    if st.newer.is_some() {
+                        crate::update::start(root, self.port_update.clone(), ctx.clone());
+                    } else {
+                        crate::update::check(root, self.port_update.clone(), ctx.clone());
+                    }
+                }
                 // 0 location
                 self.row(ui, x0, x1, top + 88.0, "Game location", &short(&dir, 70));
                 let (_, c) = ghost(ui, x1, top + 110.0, "BROWSE", !running);
@@ -639,11 +660,11 @@ impl App {
                 ghost(ui, x1, y + 22.0, "UNINSTALL", false);
                 // 5 launch arguments
                 let y = top + 308.0;
-                self.row(ui, x0, x1, y, "Launch arguments", "Env switches, NAME=VALUE with spaces. Profile settings win");
+                self.row(ui, x0, x1, y, "Launch arguments", "Added to the profile's: -WarmAll, -NoFG, VICTORY_MNK=1 ... (spaces between). Yours win");
                 let r = egui::Rect::from_min_max(egui::pos2(x1 - 260.0, y + 6.0), egui::pos2(x1, y + 38.0));
                 let changed = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-                        ui.add_sized(r.size(), egui::TextEdit::singleline(&mut self.cfg.launch_args).hint_text("Launch arguments").vertical_align(egui::Align::Center)).changed()
+                        ui.add_sized(r.size(), egui::TextEdit::singleline(&mut self.cfg.launch_args).hint_text("e.g. -WarmAll VICTORY_MNK=1").vertical_align(egui::Align::Center)).changed()
                     })
                     .inner;
                 if changed {
