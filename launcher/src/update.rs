@@ -61,6 +61,7 @@ pub fn start_menu(game_dir: PathBuf) {
         let icon = make_icon(&game_dir).map(|i| format!("$k.IconLocation = '{}'; ", q(&i))).unwrap_or_default();
         let ps = format!(
             "$l = Join-Path ([Environment]::GetFolderPath('Programs')) 'LNX-VI.lnk'; $s = New-Object -ComObject WScript.Shell; \
+             if (Test-Path $l) {{ $t = $s.CreateShortcut($l).TargetPath; if ($t -and $t -ne '{me}' -and (Test-Path $t)) {{ exit }} }}; \
              $k = $s.CreateShortcut($l); $k.TargetPath = '{me}'; $k.WorkingDirectory = '{dir}'; \
              $k.Description = 'LNX-VI launcher'; {icon}$k.Save()",
             me = q(&me),
