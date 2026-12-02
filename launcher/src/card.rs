@@ -107,8 +107,39 @@ fn speed(series: u32, model: u32, ti: bool, sup: bool) -> f32 {
     }
 }
 
-/// The settings picked for this card. None for a card that is not an RTX 20 to 50 (older series come later).
+/// Under this much RAM the auto profile leaves ray tracing off. On 16 GB PCs (15 GB visible) the process
+/// commits about 19 GB and the memory Windows lets the card share (about half the RAM) runs out within
+/// about 2 minutes with ray tracing on: `no shared buffer ... 0x8007000E`, then "a host state prelude did
+/// not record" (RTX 5060, 15 GB, Series S, DLSS Performance, 2026-12-02). With ray tracing off the structure
+/// builder is off, and with it the 3,200 MB early reserve (`VICTORY_LOW_EARLY_MB`, upload.rs).
+const LOW_RAM_GB: f32 = 24.0;
+
+/// The PC's RAM in GB (what Windows sees), once. None: not known, or `VICTORY_RAM_CHECK=0` (the check off).
+pub fn ram_gb() -> Option<f32> {
+    static RAM: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *RAM.get_or_init(|| {
+        if std::env::var_os("VICTORY_RAM_CHECK").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize"])
+            .creation_flags(NO_WINDOW)
+            .output()
+            .ok()?;
+        let kb: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+        Some((kb / (1024.0 * 1024.0)) as f32)
+    })
+}
+
+/// The settings picked for this card and this PC's RAM. None for a card that is not an RTX 20 to 50 (older
+/// series come later).
 pub fn preset(card: &Card) -> Option<Preset> {
+    preset_with_ram(card, ram_gb())
+}
+
+/// [`preset`] with the RAM given (None: unknown, treated as enough).
+fn preset_with_ram(card: &Card, ram: Option<f32>) -> Option<Preset> {
+    let low_ram = ram.is_some_and(|gb| gb < LOW_RAM_GB);
     let (series, model, ti, sup, laptop) = parse(&card.name)?;
     let gb = card.vram_mb as f32 / 1024.0;
     let mut s = speed(series, model, ti, sup);
@@ -117,7 +148,7 @@ pub fn preset(card: &Card) -> Option<Preset> {
     }
     // RTX 20 cards trace rays slower than their raster speed says
     let rt_speed = if series == 20 { s * 0.8 } else { s };
-    let rt = rt_speed >= 0.75 && gb >= 7.5;
+    let rt = rt_speed >= 0.75 && gb >= 7.5 && !low_ram;
     let series_x = gb >= 11.5 && s >= 1.8;
     // DLSS mode from the speed left once RT and the console's size are paid for
     let budget = if rt { s } else { s * 1.35 } / if series_x { 1.6 } else { 1.0 };
@@ -158,7 +189,9 @@ pub fn preset(card: &Card) -> Option<Preset> {
         if fg { ", frame gen" } else { "" }
     );
     let mut note = String::new();
-    if !rt {
+    if low_ram {
+        note.push_str("Ray tracing is off: this PC has under 24 GB of RAM, and with it on the game runs out of memory. ");
+    } else if !rt {
         note.push_str("Ray tracing is off on this card (too slow or too little memory): light looks flatter. ");
     }
     if !fg {
@@ -321,7 +354,7 @@ mod tests {
 
     #[test]
     fn tested_card_gets_tested_settings() {
-        let p = preset(&card("NVIDIA GeForce RTX 5060 Ti", 8)).unwrap();
+        let p = preset_with_ram(&card("NVIDIA GeForce RTX 5060 Ti", 8), None).unwrap();
         assert!(p.args.contains("-SeriesS") && p.args.contains("-Dlss balanced") && p.args.contains("-FrameGen"));
         assert!(p.args.contains("VICTORY_BVH_NATIVE=1"));
         assert!(!p.args.split(' ').any(|a| a.is_empty()));
@@ -340,12 +373,23 @@ mod tests {
     #[test]
     fn every_series() {
         for (n, gb) in [("RTX 2060", 6), ("RTX 2080 Ti", 11), ("RTX 3060", 12), ("RTX 3070", 8), ("RTX 4060 Laptop GPU", 8), ("RTX 4090", 24), ("RTX 5090", 32), ("RTX 5070 Ti", 16)] {
-            let p = preset(&card(&format!("NVIDIA GeForce {n}"), gb)).unwrap();
+            let p = preset_with_ram(&card(&format!("NVIDIA GeForce {n}"), gb), None).unwrap();
             println!("{n:22} {gb:2} GB -> {} | {}", p.label, p.args);
         }
-        assert!(preset(&card("NVIDIA GeForce RTX 2060", 6)).unwrap().args.contains("ultraperformance"));
-        assert!(!preset(&card("NVIDIA GeForce RTX 2060", 6)).unwrap().args.contains("BVH_BUILDER"));
-        assert!(preset(&card("NVIDIA GeForce RTX 4090", 24)).unwrap().args.starts_with("-Dlss"));
-        assert!(preset(&card("NVIDIA GeForce GTX 1080", 8)).is_none());
+        assert!(preset_with_ram(&card("NVIDIA GeForce RTX 2060", 6), None).unwrap().args.contains("ultraperformance"));
+        assert!(!preset_with_ram(&card("NVIDIA GeForce RTX 2060", 6), None).unwrap().args.contains("BVH_BUILDER"));
+        assert!(preset_with_ram(&card("NVIDIA GeForce RTX 4090", 24), None).unwrap().args.starts_with("-Dlss"));
+        assert!(preset_with_ram(&card("NVIDIA GeForce GTX 1080", 8), None).is_none());
+    }
+
+    #[test]
+    fn under_24_gb_of_ram_leaves_ray_tracing_off() {
+        let c = card("NVIDIA GeForce RTX 5060", 8);
+        let low = preset_with_ram(&c, Some(15.4)).unwrap();
+        assert!(!low.args.contains("VICTORY_BVH_BUILDER") && low.label.contains("RT off") && low.note.contains("24 GB"));
+        let plenty = preset_with_ram(&c, Some(31.9)).unwrap();
+        assert!(plenty.args.contains("VICTORY_BVH_BUILDER=1") && plenty.label.contains("RT on"));
+        // RAM unknown: as before
+        assert_eq!(preset_with_ram(&c, None).unwrap().args, plenty.args);
     }
 }
