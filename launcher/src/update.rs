@@ -73,11 +73,38 @@ pub fn start_menu(game_dir: PathBuf) {
 /// %LOCALAPPDATA%\LNX-VI\icon.ico from the game's logo (xbs_logo_480.png, else xbs_logo_150.png).
 fn make_icon(game_dir: &Path) -> Option<PathBuf> {
     let src = [game_dir.join("xbs_logo_480.png"), game_dir.join("xbs_logo_150.png")].into_iter().find(|p| p.exists())?;
-    let img = image::open(src).ok()?.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
+    let img = image::open(src).ok()?;
     let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LNX-VI");
     std::fs::create_dir_all(&dir).ok()?;
-    let out = dir.join("icon.ico");
-    img.save_with_format(&out, image::ImageFormat::Ico).ok()?;
+    // One icon file with the sizes Windows asks for (16 to 256), each a PNG inside: with a single 256 px image
+    // the Start menu and search drew a blank page.
+    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
+    let mut pngs = Vec::new();
+    for s in sizes {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        img.resize_exact(s, s, image::imageops::FilterType::Lanczos3).to_rgba8().write_to(&mut buf, image::ImageFormat::Png).ok()?;
+        pngs.push(buf.into_inner());
+    }
+    let mut ico: Vec<u8> = vec![0, 0, 1, 0];
+    ico.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len() as u32;
+    for (s, png) in sizes.iter().zip(&pngs) {
+        let b = if *s >= 256 { 0 } else { *s as u8 };
+        ico.extend_from_slice(&[b, b, 0, 0]);
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for png in &pngs {
+        ico.extend_from_slice(png);
+    }
+    // a new name each time it changes, so Windows' icon cache does not keep the old (blank) one
+    let out = dir.join(format!("icon-{}.ico", ico.len()));
+    if !out.exists() {
+        std::fs::write(&out, &ico).ok()?;
+    }
     Some(out)
 }
 
