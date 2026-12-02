@@ -56,7 +56,14 @@ struct Profile {
 /// Profiles of a portable (release) launcher: the port's own `scripts\play-nvidia.ps1` with the
 /// settings tested on an 8 GB RTX card; the game's exe is added from the chosen game folder.
 fn portable_profiles() -> Vec<Profile> {
-    let p = |n: &str, a: &str| Profile { name: n.into(), script: r"scripts\play-nvidia.ps1".into(), args: a.into(), warm: String::new(), warm_args: String::new() };
+    // WARM CACHE: the same switches with -WarmAll (every known pipeline built ahead, then it exits)
+    let p = |n: &str, a: &str| Profile {
+        name: n.into(),
+        script: r"scripts\play-nvidia.ps1".into(),
+        args: a.into(),
+        warm: r"scripts\play-nvidia.ps1".into(),
+        warm_args: format!("{} -WarmAll", a.replace(" -Preload", "")),
+    };
     vec![
         p("Series S, DLSS Quality, frame gen (recommended)", "-SeriesS -Dlss quality -FrameGen -Preload"),
         p("Series S, DLSS Balanced, frame gen (faster)", "-SeriesS -Dlss balanced -FrameGen -Preload"),
@@ -734,7 +741,9 @@ impl App {
         if t <= 0.0 {
             return;
         }
-        let card = egui::Rect::from_min_size(at + Vec2::new(0.0, -6.0 * (1.0 - t)), Vec2::new(205.0, row * self.profiles.len() as f32 + 10.0));
+        // as wide as the longest name (bold, as the chosen one is drawn), never narrower than 205
+        let widest = self.profiles.iter().map(|p| ui.ctx().fonts_mut(|f| f.layout_no_wrap(p.name.clone(), bold(11.5), Color32::WHITE).size().x)).fold(0.0, f32::max);
+        let card = egui::Rect::from_min_size(at + Vec2::new(0.0, -6.0 * (1.0 - t)), Vec2::new((widest + 30.0).max(205.0), row * self.profiles.len() as f32 + 10.0));
         let mut lp = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("profile-menu")));
         lp.set_opacity(t);
         lp.rect_filled(card.translate(Vec2::new(0.0, 4.0)), CornerRadius::same(8), Color32::from_black_alpha(120));
@@ -1000,11 +1009,7 @@ impl eframe::App for App {
                 self.opener = [kb, pr];
                 self.profile_menu(ui, egui::pos2(x, 372.0));
             }
-            Tab::UpdateLog => {
-                let x = side + 46.0;
-                ui.painter().text(egui::pos2(x, 110.0), egui::Align2::LEFT_TOP, "Update log", bold(22.0), Color32::WHITE);
-                ui.painter().text(egui::pos2(x, 146.0), egui::Align2::LEFT_TOP, "Coming soon: what changed in each build of the port.", FontId::proportional(12.0), Color32::from_rgb(200, 200, 206));
-            }
+            Tab::UpdateLog => update_log(ui, egui::Rect::from_min_max(egui::pos2(side + 46.0, 100.0), egui::pos2(w - 40.0, h - 44.0))),
             Tab::Settings => self.settings_content(ui, full, side),
         }
         if !self.status.is_empty() {
@@ -1017,6 +1022,85 @@ impl eframe::App for App {
             );
         }
     }
+}
+
+/// The update log, built into the launcher from changelog.txt ("## date | tag | title", then "- " lines).
+const CHANGELOG: &str = include_str!("../changelog.txt");
+
+struct Entry<'a> {
+    date: &'a str,
+    tag: &'a str,
+    title: &'a str,
+    items: Vec<&'a str>,
+}
+
+fn changelog() -> Vec<Entry<'static>> {
+    let mut out: Vec<Entry> = Vec::new();
+    for line in CHANGELOG.lines() {
+        if let Some(head) = line.strip_prefix("## ") {
+            let f: Vec<&str> = head.split('|').map(str::trim).collect();
+            out.push(Entry { date: f.first().copied().unwrap_or(""), tag: f.get(1).copied().unwrap_or(""), title: f.get(2).copied().unwrap_or(""), items: Vec::new() });
+        } else if let (Some(item), Some(e)) = (line.strip_prefix("- "), out.last_mut()) {
+            e.items.push(item);
+        }
+    }
+    out
+}
+
+/// Cards on a timeline: a sunset-coloured dot and line on the left, the newest marked LATEST.
+fn update_log(ui: &mut egui::Ui, area: egui::Rect) {
+    let p = ui.painter();
+    p.text(area.min, egui::Align2::LEFT_TOP, "Update log", bold(22.0), Color32::WHITE);
+    p.text(area.min + Vec2::new(0.0, 32.0), egui::Align2::LEFT_TOP, "What changed in each build of the port", FontId::proportional(12.0), Color32::from_rgb(170, 170, 178));
+    gradient_bar(p, egui::Rect::from_min_size(area.min + Vec2::new(0.0, 54.0), Vec2::new(120.0, 3.0)), 1.0);
+    let list = egui::Rect::from_min_max(area.min + Vec2::new(0.0, 70.0), area.max);
+    let entries = changelog();
+    let n = entries.len().max(2) as f32;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            for (i, e) in entries.iter().enumerate() {
+                let accent = sunset(1.0 - i as f32 / (n - 1.0));
+                let inner = egui::Frame::new()
+                    .fill(Color32::from_rgb(22, 22, 27))
+                    .stroke(Stroke::new(1.0, if i == 0 { accent.gamma_multiply(0.7) } else { Color32::from_rgb(48, 48, 56) }))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin { left: 34, right: 18, top: 14, bottom: 14 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(e.date).font(FontId::proportional(11.5)).color(Color32::from_rgb(150, 150, 160)));
+                            ui.add_space(6.0);
+                            egui::Frame::new().fill(accent.gamma_multiply(0.22)).corner_radius(CornerRadius::same(9)).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+                                ui.label(RichText::new(e.tag.to_uppercase()).font(bold(10.0)).color(accent));
+                            });
+                            if i == 0 {
+                                egui::Frame::new().fill(ORANGE).corner_radius(CornerRadius::same(9)).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+                                    ui.label(RichText::new("LATEST").font(bold(10.0)).color(Color32::BLACK));
+                                });
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e.title).font(bold(16.0)).color(Color32::WHITE));
+                        ui.add_space(6.0);
+                        for item in &e.items {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(RichText::new("▸").font(FontId::proportional(12.0)).color(accent));
+                                ui.label(RichText::new(*item).font(FontId::proportional(12.5)).color(Color32::from_rgb(214, 214, 222)));
+                            });
+                        }
+                    });
+                // the timeline: a line through the cards and a glowing dot at each title
+                let r = inner.response.rect;
+                let dot = egui::pos2(r.left() + 17.0, r.top() + 22.0);
+                let p = ui.painter();
+                p.line_segment([egui::pos2(dot.x, r.top() + 8.0), egui::pos2(dot.x, r.bottom() - 8.0)], Stroke::new(2.0, accent.gamma_multiply(0.35)));
+                p.circle_filled(dot, 9.0, accent.gamma_multiply(0.25));
+                p.circle_filled(dot, 5.0, accent);
+            }
+        });
+    });
 }
 
 fn window_icon() -> Option<egui::IconData> {
