@@ -1,4 +1,8 @@
 # LNX-VI update log, newest first. "## date | tag | title", then "- " lines.
+## 2026-12-02 | v0.3-test | Faster loading
+- Shader cache packed into one file: no more opening 130,000 small files (first start packs it once, a few minutes)
+- Windows search keeps pointing at your LNX-VI, not at another copy you opened once
+- A launcher built from the source finds the port by itself (PLAY was UNAVAILABLE)
 ## 2026-12-02 | v0.2-test | Easier for testers
 - Settings picked for your card: every RTX 20, 30, 40 and 50 (older cards later)
 - Ray tracing and the look fixes really turn on now (v0.1's profiles left RT off: flat, pale light)
