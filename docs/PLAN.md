@@ -140,3 +140,22 @@ the driver's cache +1.5 GB. The next run, same spot: 0 in-play pipeline waits, l
 | `VICTORY_RELAY=2`, with or without `VICTORY_SUBMIT_SPLIT=1` | within noise or slower (step 2 above) |
 | `VICTORY_WC_BAR=1` | slower: 20.2 / 15.6 (step 2b above) |
 | `VICTORY_ASK_FIRST=1` + `VICTORY_OFF_LINE=1` | +3 %, kept |
+
+## The last shader that does not translate (2026-12-02)
+
+`shadowmask:CS_TraceShadowRays_FullAdaptive` (`#dbdbf36298727135`, wave32 compute), refused
+at `0xae80`: "a lane mask holding lanes elsewhere read as data". It is preloaded but no run
+binds it (8 logs of 2026-12-02), so nothing on screen waits for it.
+
+Cause: the title's compiler reuses `s27`. In two loops (`0x1ebc`-`0x2200`, `0x4a0c`-`0x4d50`)
+it holds a saved EXEC; elsewhere data (`0x1414`, `0x4c64`, `0x881c`). The join at `0x8888`
+mixes both, so `structure.rs` (`join`: one derived argument makes the phi a mask) calls it a
+mask; `s31 = s27 & 0x1fffff` (`0x9a38`) and `s35 = s32 | s31` (`0x9c84`) follow, and
+`v_cmp_ne_u32 vcc, s35, v62` (`0xae74`) reads `s35` as a number. A mask built from a join
+is not in `active`, so `mask_dword` refuses.
+
+A fix: give such values a number instead of a ballot, through the joins (data arguments as
+they are, mask arguments balloted where written; both loop masks are `active` there). That
+means numeric phis in lowering, not done: no visible gain while the shader is not used.
+`VICTORY_TRANSLATE_ONLY=dbdbf36298727135 victory translate --pipelines` shows it alone;
+`VICTORY_SHADER_ONLY=... victory shader-info --disasm <shaders.rpf>` lists its code.

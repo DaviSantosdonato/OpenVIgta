@@ -140,7 +140,8 @@ Known issues:
   (the recommended settings below include it).
 - Pause menu and map render the full world with RT behind them. Making them faster is planned.
 - **Geometry shaders** (the title's 195 voxelizing programs, port of ReVIctory's work) now
-  translate: 25,984 of 25,985 shaders; one lane-mask shadow-ray shader is left.
+  translate: 25,984 of 25,985 shaders; one lane-mask shadow-ray shader is left. It is only
+  preloaded, never used in play (8 runs checked); why it stops is in `docs/PLAN.md`.
 - **Speckled car paint at night** (red/teal grain, a checkered strip on the sill) and some
   billboards drawn black or grey: seen in a DLSS Performance drive, not yet looked at.
 
