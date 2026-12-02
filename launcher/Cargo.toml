@@ -19,3 +19,6 @@ winresource = "*"
 
 # Standalone: not part of the port workspace.
 [workspace]
+
+[features]
+public = []
