@@ -5,6 +5,9 @@
 - Asks for your game folder on first start; a button fetches the DLSS files
 - COPY LOG: one report (no personal info) to send when it crashes
 - UPDATE in the game's settings: newest version downloaded (or pulled and built), launcher restarted
+- Art and icon from your own game files (window, taskbar, Windows search): nothing to download
+- Windows search finds LNX-VI by itself (Start menu entry made at start)
+- Launch arguments: type -WarmAll (or -NoFG, VICTORY_...=1) and it adds to the profile
 - Help text on dark panels, readable on any art
 - PortWatch panel updated to today's values, built into the launcher
 ## 2026-12-02 | v0.1-test | First download, launcher included

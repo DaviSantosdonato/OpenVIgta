@@ -44,19 +44,23 @@ fn home(file: &str) -> PathBuf {
 pub struct Config {
     pub game_dir: String,
     pub launch_args: String,
+    /// NAME=VALUE pairs for this PC only (paths: saves, shader cache), set in the scripts' environment; kept in
+    /// launcher.cfg as `env = ...` and not shown in SETTINGS
+    pub env: String,
     pub name: String,
     pub auto_update: bool,
 }
 
 impl Config {
     pub fn load() -> Config {
-        let mut c = Config { game_dir: DEFAULT_GAME.into(), launch_args: String::new(), name: "Player".into(), auto_update: portable().is_none() };
+        let mut c = Config { game_dir: DEFAULT_GAME.into(), launch_args: String::new(), env: String::new(), name: "Player".into(), auto_update: portable().is_none() };
         if let Ok(t) = std::fs::read_to_string(home("launcher.cfg")) {
             for line in t.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     match k.trim() {
                         "game_dir" => c.game_dir = v.trim().into(),
                         "launch_args" => c.launch_args = v.trim().into(),
+                        "env" => c.env = v.trim().into(),
                         "name" => c.name = v.trim().into(),
                         "auto_update" => c.auto_update = v.trim() != "0",
                         _ => {}
@@ -71,7 +75,10 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let t = format!("game_dir = {}\nlaunch_args = {}\nname = {}\nauto_update = {}\n", self.game_dir, self.launch_args, self.name, u8::from(self.auto_update));
+        let t = format!(
+            "game_dir = {}\nlaunch_args = {}\nenv = {}\nname = {}\nauto_update = {}\n",
+            self.game_dir, self.launch_args, self.env, self.name, u8::from(self.auto_update)
+        );
         let _ = std::fs::write(home("launcher.cfg"), t);
     }
 }

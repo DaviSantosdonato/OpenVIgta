@@ -52,20 +52,33 @@ fn newer(tag: &str, have: &str) -> bool {
 
 /// Puts LNX-VI in the Start menu (Windows search finds it there), pointing at this exe; done again when the
 /// folder was moved. A shortcut that already points here is left alone.
-pub fn start_menu() {
-    std::thread::spawn(|| {
+pub fn start_menu(game_dir: PathBuf) {
+    std::thread::spawn(move || {
         let Ok(me) = std::env::current_exe() else { return };
         let Some(dir) = me.parent() else { return };
         let q = |p: &Path| p.display().to_string().replace('\'', "''");
+        // its icon: the game's logo, made into an .ico on this PC (no game art ships with the launcher)
+        let icon = make_icon(&game_dir).map(|i| format!("$k.IconLocation = '{}'; ", q(&i))).unwrap_or_default();
         let ps = format!(
             "$l = Join-Path ([Environment]::GetFolderPath('Programs')) 'LNX-VI.lnk'; $s = New-Object -ComObject WScript.Shell; \
-             $k = $s.CreateShortcut($l); if ($k.TargetPath -ne '{me}') {{ $k.TargetPath = '{me}'; $k.WorkingDirectory = '{dir}'; \
-             $k.Description = 'LNX-VI launcher'; $k.Save() }}",
+             $k = $s.CreateShortcut($l); $k.TargetPath = '{me}'; $k.WorkingDirectory = '{dir}'; \
+             $k.Description = 'LNX-VI launcher'; {icon}$k.Save()",
             me = q(&me),
             dir = q(dir)
         );
         let _ = Command::new("powershell.exe").args(["-NoProfile", "-Command", &ps]).creation_flags(NO_WINDOW).status();
     });
+}
+
+/// %LOCALAPPDATA%\LNX-VI\icon.ico from the game's logo (xbs_logo_480.png, else xbs_logo_150.png).
+fn make_icon(game_dir: &Path) -> Option<PathBuf> {
+    let src = [game_dir.join("xbs_logo_480.png"), game_dir.join("xbs_logo_150.png")].into_iter().find(|p| p.exists())?;
+    let img = image::open(src).ok()?.resize_exact(256, 256, image::imageops::FilterType::Lanczos3);
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("LNX-VI");
+    std::fs::create_dir_all(&dir).ok()?;
+    let out = dir.join("icon.ico");
+    img.save_with_format(&out, image::ImageFormat::Ico).ok()?;
+    Some(out)
 }
 
 fn is_source(root: &Path) -> bool {

@@ -389,7 +389,7 @@ impl App {
         let port_update = update::Shared::default();
         if let Some(root) = settings::portable() {
             update::check(root.to_path_buf(), port_update.clone(), cc.egui_ctx.clone());
-            update::start_menu();
+            update::start_menu(PathBuf::from(&cfg.game_dir));
         }
         App { collapsed: std::env::var_os("LAUNCHER_COLLAPSED").is_some(), menu: std::env::var_os("LAUNCHER_MENU").is_some(), opener: [egui::Rect::NOTHING; 2], cfg, job: Default::default(), page: 4, confirm_move: None, update, port_update, card_note: card::detect().as_ref().and_then(card::preset).map(|p| p.note), logo, title_img, game_icon, pfp, extra, game: 0, progress: Progress::load(&[exe_dir.clone(), home.clone()]), background, profiles, chosen: 0, tab: if std::env::var_os("LAUNCHER_TAB").is_some() { Tab::Settings } else { Tab::Games }, status: String::new() }
     }
@@ -427,6 +427,11 @@ impl App {
         const KEPT: [&str; 10] = ["VICTORY_MENU_PAD", "VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CONFIG", "VICTORY_GAME_DIR", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR", "VICTORY_STREAMLINE_DIR", "VICTORY_FIDELITYFX_DIR", "VICTORY_LOG"];
         let mut words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
         let mut extra_more = Vec::new();
+        for w in self.cfg.env.split_whitespace() {
+            if let Some((k, v)) = w.split_once('=') {
+                cmd.env(k, v);
+            }
+        }
         for w in self.cfg.launch_args.split_whitespace() {
             if let Some((k, v)) = w.split_once('=') {
                 cmd.env(k, v);
@@ -1274,8 +1279,13 @@ fn update_log(ui: &mut egui::Ui, area: egui::Rect) {
     });
 }
 
+/// The window's (and taskbar's) icon: the game's own logo from its folder (xbs_logo_480.png, the same name in
+/// every copy), else the launcher's.
 fn window_icon() -> Option<egui::IconData> {
-    let p = [r"E:\XCL\launcher\assets\icon.png"].into_iter().map(PathBuf::from).find(|p| p.exists())?;
+    let game = PathBuf::from(Config::load().game_dir);
+    let p = [game.join("xbs_logo_480.png"), game.join("xbs_logo_150.png"), PathBuf::from(r"E:\XCL\launcher\assets\icon.png")]
+        .into_iter()
+        .find(|p| p.exists())?;
     let i = image::open(p).ok()?.to_rgba8();
     let i = image::imageops::resize(&i, 256, 256, image::imageops::FilterType::Lanczos3);
     Some(egui::IconData { rgba: i.into_raw(), width: 256, height: 256 })
