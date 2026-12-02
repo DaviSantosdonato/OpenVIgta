@@ -23,6 +23,8 @@ use victory_shader::{HwStage, RootType};
 pub(crate) const FORMAT: u32 = 1;
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+/// The cache folder and its packed entries (`shader_pack`).
+static PACK: OnceLock<(PathBuf, crate::shader_pack::Pack)> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -33,8 +35,20 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
-    match Cache::open(dir) {
+    match Cache::open(dir.clone()) {
         Ok(cache) => {
+            if crate::shader_pack::enabled() {
+                let started = std::time::Instant::now();
+                match crate::shader_pack::build(&dir) {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(entries = n, ms = started.elapsed().as_millis() as u64, "shader cache packed"),
+                    Err(error) => tracing::warn!(%error, "shader cache not packed"),
+                }
+                if let Some(pack) = crate::shader_pack::open(&dir) {
+                    tracing::info!(entries = pack.len(), "shader pack open");
+                    let _ = PACK.set((dir.clone(), pack));
+                }
+            }
             let days = std::env::var("VICTORY_SHADER_CACHE_DAYS").ok().and_then(|v| v.parse::<u64>().ok());
             if let Some(days) = days.filter(|&d| d > 0) {
                 let cache = cache.clone();
@@ -457,7 +471,11 @@ fn cached(
     };
     let key = CacheKey::new(&converter, &input);
     let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+    let packed = PACK
+        .get()
+        .and_then(|(dir, pack)| crate::shader_pack::entry_name(dir, &path).and_then(|n| pack.get(&n)));
+    let from_pack = packed.is_some();
+    if let Some(shader) = packed.or_else(|| std::fs::read(&path).ok()).and_then(|bytes| decode(&bytes)) {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
             tracing::debug!(
                 entry = %entry_name(&path),
@@ -466,7 +484,9 @@ fn cached(
             let _ = std::fs::remove_file(&path);
         } else {
             HITS.fetch_add(1, Ordering::Relaxed);
-            Cache::mark_used(&path);
+            if !from_pack {
+                Cache::mark_used(&path);
+            }
             tracing::debug!(entry = %entry_name(&path), "shader from the cache");
             return Ok(shader);
         }

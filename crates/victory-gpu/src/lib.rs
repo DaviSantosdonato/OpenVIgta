@@ -197,6 +197,8 @@ mod sampled;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+mod shader_pack;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod pairmiss;
