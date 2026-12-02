@@ -19,6 +19,35 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV)
 > (12 GB or more, RTX 4070/4080/4090/5070/5080/5090), a faster CPU (more cores or X3D) or a full
 > PCIe x16 slot. Join the Discord and post your specs, the fps on the overlay and the log.
 
+## Download (no build needed)
+
+A ready `victory.exe` is on the [Releases](https://github.com/Linox-IDK/LNX-victory/releases) page.
+It holds the port only: **no game files** (use your own copy) and **no NVIDIA DLLs**.
+
+1. Unzip the release anywhere.
+2. For DLSS and frame gen, get the [NVIDIA Streamline SDK](https://github.com/NVIDIAGameWorks/Streamline/releases)
+   (v2.14.16) and point `VICTORY_STREAMLINE_DIR` at its `bin\x64` folder.
+3. In PowerShell, in the unzipped folder:
+
+```powershell
+$env:VICTORY_STREAMLINE_DIR = '<streamline>\bin\x64'
+.\scripts\play-nvidia.ps1 -Exe '<your game folder>\<game exe>' -SeriesS -Dlss quality -FrameGen -Preload
+```
+
+The first start translates the shaders and builds the pipelines (long, once). Logs are in
+`%LOCALAPPDATA%\victory\logs`: post them on the Discord when something breaks.
+
+Settings tested on the RTX 5060 Ti 8 GB (2026-12-02, native RT on, geometry shaders on):
+
+| Console | DLSS | fps (frame gen off) | Card memory |
+| --- | --- | --- | --- |
+| Series S | Quality | about 15 (30 with frame gen 2x): clean picture, **recommended** | 6.0 GB, fits |
+| Series S | Balanced | 22-23 (45 with frame gen 2x) | 6.2 GB |
+| Series X | Balanced | 15-16 | 7.2 GB, over the 8 GB card's budget |
+| Series X | Quality | 13 (27 with frame gen 2x): looks best, stable | 7.9 GB, over the budget |
+
+Faces flicker dark with F1 > "Face relocation and heat haze" off: turn it on.
+
 ## At a glance: PortWatch test (2026-12-01)
 
 Run to [PortWatch](https://portwatch-vi.xyz)'s test rules: **render 2560x1440, output 3840x2160**
@@ -111,6 +140,8 @@ Known issues:
   mode, which turns off the small-texture fallback. Fix: `VICTORY_LEVELS_ON_DEMAND=0`
   (the recommended settings below include it).
 - Pause menu and map render the full world with RT behind them. Making them faster is planned.
+- **Geometry shaders** (the title's 195 voxelizing programs, port of ReVIctory's work) now
+  translate: 25,984 of 25,985 shaders; one lane-mask shadow-ray shader is left.
 - **Speckled car paint at night** (red/teal grain, a checkered strip on the sill) and some
   billboards drawn black or grey: seen in a DLSS Performance drive, not yet looked at.
 
