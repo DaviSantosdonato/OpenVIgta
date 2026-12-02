@@ -112,7 +112,7 @@ fn speed(series: u32, model: u32, ti: bool, sup: bool) -> f32 {
 /// about 2 minutes with ray tracing on: `no shared buffer ... 0x8007000E`, then "a host state prelude did
 /// not record" (RTX 5060, 15 GB, Series S, DLSS Performance, 2026-12-02). With ray tracing off the structure
 /// builder is off, and with it the 3,200 MB early reserve (`VICTORY_LOW_EARLY_MB`, upload.rs).
-const LOW_RAM_GB: f32 = 24.0;
+const LOW_RAM_GB: f32 = 20.0;
 
 /// The PC's RAM in GB (what Windows sees), once. None: not known, or `VICTORY_RAM_CHECK=0` (the check off).
 pub fn ram_gb() -> Option<f32> {
@@ -190,7 +190,7 @@ fn preset_with_ram(card: &Card, ram: Option<f32>) -> Option<Preset> {
     );
     let mut note = String::new();
     if low_ram {
-        note.push_str("Ray tracing is off: this PC has under 24 GB of RAM, and with it on the game runs out of memory. ");
+        note.push_str("Ray tracing is off: this PC has under 20 GB of RAM, and with it on the game runs out of memory. ");
     } else if !rt {
         note.push_str("Ray tracing is off on this card (too slow or too little memory): light looks flatter. ");
     }
@@ -383,11 +383,13 @@ mod tests {
     }
 
     #[test]
-    fn under_24_gb_of_ram_leaves_ray_tracing_off() {
+    fn under_20_gb_of_ram_leaves_ray_tracing_off() {
         let c = card("NVIDIA GeForce RTX 5060", 8);
         let low = preset_with_ram(&c, Some(15.4)).unwrap();
-        assert!(!low.args.contains("VICTORY_BVH_BUILDER") && low.label.contains("RT off") && low.note.contains("24 GB"));
+        assert!(!low.args.contains("VICTORY_BVH_BUILDER") && low.label.contains("RT off") && low.note.contains("20 GB"));
         let plenty = preset_with_ram(&c, Some(31.9)).unwrap();
+        // a 24 GB PC shows Windows about 23.7 GB: it keeps ray tracing
+        assert!(preset_with_ram(&c, Some(23.7)).unwrap().args.contains("VICTORY_BVH_BUILDER=1"));
         assert!(plenty.args.contains("VICTORY_BVH_BUILDER=1") && plenty.label.contains("RT on"));
         // RAM unknown: as before
         assert_eq!(preset_with_ram(&c, None).unwrap().args, plenty.args);
