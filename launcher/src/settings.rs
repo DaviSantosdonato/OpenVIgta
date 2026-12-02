@@ -21,7 +21,8 @@ pub fn portable() -> Option<&'static Path> {
     ROOT.get_or_init(|| {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
-        let found = [Some(dir), dir.parent()].into_iter().flatten().find(|d| {
+        // Its own folder or up to 4 above it: a source build runs it from launcher\target\release.
+        let found = dir.ancestors().take(5).find(|d| {
             d.join(r"target\release\victory.exe").exists() && d.join(r"scripts\play-nvidia.ps1").exists()
         });
         found.map(Path::to_path_buf)
