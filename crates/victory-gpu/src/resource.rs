@@ -2532,6 +2532,47 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// Texture park (`VICTORY_TEX_PARK=1`, idea from TrustNo1/Darner's
+/// `DARNER_TEX_PARK`, GPL-3.0-or-later): a texture the title fills that the
+/// card has no room for ([`room`]) gets its host copy whole in the PC's memory
+/// (a custom heap in `MEMORY_POOL_L0`, no CPU access, which the card's shaders
+/// sample over the bus) instead of waiting. Waiting, it showed the gray
+/// stand-in: ashen skin, white trees on 8 GB cards, where everything but
+/// textures took some 5 GB of a 6.9 GB budget (2026-12-03).
+#[cfg(windows)]
+pub(crate) fn park_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TEX_PARK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("texture park: textures the card has no room for are made whole in the PC's memory (VICTORY_TEX_PARK=1)");
+        }
+        on
+    })
+}
+
+/// Since the start: textures parked, and their bytes.
+#[cfg(windows)]
+pub(crate) static PARKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether the PC's memory shared with the card can take more parked
+/// textures: in use under `VICTORY_TEX_PARK_SHARED_PERCENT` (75) of its budget.
+#[cfg(windows)]
+pub(crate) fn park_room(memory: Option<[u64; 4]>) -> bool {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_TEX_PARK_SHARED_PERCENT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(75u64).clamp(10, 95)
+    });
+    park_on() && memory.is_some_and(|[_, _, shared_budget, shared_used]| shared_used < shared_budget / 100 * percent)
+}
+
+/// [`room`] for the texture queue: with the park, room as long as the PC's
+/// shared memory has it ([`park_room`]); the copy goes there.
+#[cfg(windows)]
+pub(crate) fn room_or_park(memory: Option<[u64; 4]>) -> bool {
+    room(memory) || park_room(memory)
+}
+
 /// The card's memory in use as the texture queue counts it ([`room`]) and
 /// slot eviction with it ([`slot_evict`]): `used` as the system says, less
 /// what lies free in texture blocks, plus what is kept for card copies of
@@ -5212,14 +5253,35 @@ fn try_host_texture(
         }
         value
     });
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
+    // Parked ([`park_on`]): a texture the title fills, only sampled, that the
+    // card has no room for, whole in the PC's memory.
+    let parked = !reserved
+        && park_on()
+        && fills(desc)
+        && d.flags & (TARGET | DEPTH | UNORDERED) == 0
+        && clear_value.is_none()
+        && {
+            let memory = host.video_memory();
+            !room(memory) && park_room(memory)
+        };
+    let heap = if parked {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel). A reserved texture must stay whole so `tiles` can map it.
     if !reserved
+        && !parked
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -5312,6 +5374,16 @@ fn try_host_texture(
     {
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         return Err(e);
+    }
+    if parked && let Some(t) = &texture {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a live resource; a plain query.
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[t.GetDesc()]) }.SizeInBytes;
+        let n = PARKED[0].fetch_add(1, Relaxed) + 1;
+        let total = PARKED[1].fetch_add(bytes, Relaxed) + bytes;
+        if n.is_power_of_two() {
+            tracing::info!(parked = n, parked_mb = total >> 20, "texture park: a texture the card had no room for made in the PC's memory");
+        }
     }
     if let Some(t) = &texture {
         crate::host::name(t, || {
@@ -5800,6 +5872,32 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 /// the console's pipes and packers
 /// ([`victory_formats::texture::Layout::configure_xor`]).
 #[cfg(windows)]
+/// The words of the shader view a texture's own view is (a view written
+/// without a description: format, dimension, mapping, a pad, then the
+/// first level, levels, first slice and slices); `None` for a buffer.
+/// (From Darner, GPL-3.0-or-later.)
+#[cfg(windows)]
+pub(crate) fn own_view_words(this: This) -> Option<[u32; 10]> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    let slices = u32::from(d.depth_or_array_size.max(1));
+    let samples = d.sample_count > 1;
+    let dimension = match d.dimension {
+        2 if slices > 1 => 3,
+        2 => 2,
+        3 if samples && slices > 1 => 7,
+        3 if samples => 6,
+        3 if slices > 1 => 5,
+        3 => 4,
+        TEXTURE_3D => 8,
+        _ => return None,
+    };
+    let array = if matches!(dimension, 3 | 5 | 7) { slices } else { 0 };
+    Some([d.format, dimension, 0, 0, 0, u32::MAX, 0, array, 0, 0])
+}
+
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
         return None;

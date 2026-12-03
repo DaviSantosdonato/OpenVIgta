@@ -1,4 +1,11 @@
 # LNX-VI update log, newest first. "## date | tag | title", then "- " lines.
+## 2026-12-03 | v0.5 | Real textures on 8 GB cards
+- Waiting textures show a tiny copy of themselves instead of grey: no more white ground, black roofs or ashen skin (from Darner)
+- Textures without room on the card go to the PC's memory and load sooner
+- No more texture flicker (textures are no longer unloaded and reloaded)
+- No grey squares on trees while leaves load
+- A crash in some shops is gone
+- HELP button next to Launch arguments: common switches with an ADD button
 ## 2026-12-03 | v0.4-test | Stable on 8 GB, true colors, AMD FSR
 - No more GPU crash after about 6 minutes (a compute pass read a slot that was never filled and hung the card)
 - Unused textures leave video memory: about 1 GB back on 8 GB cards, the world is no longer white or grey, higher fps

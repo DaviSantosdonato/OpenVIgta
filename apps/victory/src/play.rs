@@ -135,11 +135,16 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    // On again (2026-12-03): with it off, ~1 GB of textures no shader read sat on an
-    // 8 GB card (VRAM over budget, white world). The freezes it had are fixed (slot
-    // try_lock; slots a dispatch picks by index are made at the dispatch). Off
-    // 2026-11-28 for foliage flicker in play: watch for that.
-    ("VICTORY_SAMPLED_EVICT", "1"),
+    // Off again (2026-12-03, v0.5): on it, textures came back within 2 s of going and
+    // flickered in free roam. Textures the card has no room for now go to the PC's memory
+    // (TEX_PARK) and waiting slots show a tiny copy of their own texture (NO_NEUTRAL=2,
+    // from Darner) instead of gray, which fixed the white world on 8 GB cards.
+    ("VICTORY_SAMPLED_EVICT", "0"),
+    ("VICTORY_TEX_PARK", "1"),
+    ("VICTORY_NO_NEUTRAL", "2"),
+    // A waiting leaf card is cut away instead of drawn as a gray square.
+    ("VICTORY_NEUTRAL_ALPHA", "0"),
+    ("VICTORY_KEEP_SHOWN", "2"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // The set the 2026-11-30 native 1440p route benches ran with (route2,

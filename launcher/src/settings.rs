@@ -10,6 +10,19 @@ const HOME: &str = r"E:\XCL\launcher";
 /// No default: the game folder is picked with BROWSE (kept in launcher.cfg).
 const DEFAULT_GAME: &str = "";
 
+/// Launch arguments players ask about, with what each does (the HELP window of Launch arguments).
+const LAUNCH_HELP: &[(&str, &str)] = &[
+    ("VICTORY_MNK=1", "Mouse and keyboard controls (without it: a controller)."),
+    ("VICTORY_FULLSCREEN=1", "Fullscreen without a border. VICTORY_FULLSCREEN=0: a window."),
+    ("VICTORY_TEXTURE_ROOM_PERCENT=90", "More textures kept on the card: sharper on 10 GB+ cards. On 8 GB or less it can crash."),
+    ("VICTORY_TEXTURE_ROOM_PERCENT=75", "Fewer textures on the card: for 6 GB cards or crashes from video memory."),
+    ("VICTORY_VRAM_BUDGET_MB=6000", "Use at most this much of the card's memory (in MB): for crashes or other programs on the card."),
+    ("VICTORY_SMALL_CARD_HEADROOM_MB=512", "6 GB cards: plan 512 MB under the card's budget (fewer textures, fewer spills)."),
+    ("VICTORY_SAMPLED_EVICT=1", "Unload textures no shader read lately: ~1 GB of video memory back, but textures may flicker."),
+    ("VICTORY_NO_NEUTRAL=0", "Waiting textures show gray instead of a tiny copy of themselves (only if the game stutters)."),
+    ("VICTORY_TEX_PARK=0", "Textures without room on the card wait instead of going to the PC's memory."),
+];
+
 /// Seconds the game has been run through the launcher.
 pub static PLAYTIME: AtomicU64 = AtomicU64::new(0);
 
@@ -668,13 +681,55 @@ impl App {
                 ghost(ui, x1, y + 22.0, "UNINSTALL", false);
                 // 5 launch arguments
                 let y = top + 308.0;
-                self.row(ui, x0, x1, y, "Launch arguments", "Added to the profile's: -WarmAll, -NoFG, VICTORY_MNK=1 ... (spaces between). Yours win");
-                let r = egui::Rect::from_min_max(egui::pos2(x1 - 260.0, y + 6.0), egui::pos2(x1, y + 38.0));
-                let changed = ui
+                self.row(ui, x0, x1, y, "Launch arguments", "NAME=VALUE switches, spaces between, added to the profile's. Yours win. Press HELP");
+                let r = egui::Rect::from_min_max(egui::pos2(x1 - 330.0, y + 6.0), egui::pos2(x1 - 70.0, y + 38.0));
+                let mut changed = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(r), |ui| {
-                        ui.add_sized(r.size(), egui::TextEdit::singleline(&mut self.cfg.launch_args).hint_text("e.g. -WarmAll VICTORY_MNK=1").vertical_align(egui::Align::Center)).changed()
+                        ui.add_sized(r.size(), egui::TextEdit::singleline(&mut self.cfg.launch_args).hint_text("e.g. VICTORY_MNK=1").vertical_align(egui::Align::Center)).changed()
                     })
                     .inner;
+                let help_id = egui::Id::new("launch_args_help");
+                let mut open = ctx.data(|d| d.get_temp::<bool>(help_id).unwrap_or(false));
+                if ghost(ui, x1, y + 22.0, if open { "CLOSE" } else { "HELP" }, true).1 {
+                    open = !open;
+                }
+                if open {
+                    egui::Window::new("Launch arguments: help")
+                        .collapsible(false)
+                        .resizable(false)
+                        .default_width(520.0)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                        .show(&ctx, |ui| {
+                            ui.label("Type switches as NAME=VALUE, with a space between two (no commas, no quotes).");
+                            ui.label("They are added to the chosen profile, and yours win. Leave the box empty for the defaults.");
+                            ui.label("Press ADD to put one in the box. To undo one, delete it from the box.");
+                            ui.add_space(6.0);
+                            for (arg, what) in LAUNCH_HELP {
+                                ui.horizontal(|ui| {
+                                    let has = self.cfg.launch_args.split_whitespace().any(|w| w.eq_ignore_ascii_case(arg));
+                                    if ui.add_enabled(!has, egui::Button::new(if has { "ADDED" } else { "ADD" })).clicked() {
+                                        // A switch of the same name already there is replaced.
+                                        let name = arg.split('=').next().unwrap_or(arg);
+                                        let mut words: Vec<&str> = self
+                                            .cfg
+                                            .launch_args
+                                            .split_whitespace()
+                                            .filter(|w| !w.split('=').next().unwrap_or(w).eq_ignore_ascii_case(name))
+                                            .collect();
+                                        words.push(arg);
+                                        self.cfg.launch_args = words.join(" ");
+                                        changed = true;
+                                    }
+                                    ui.monospace(*arg);
+                                });
+                                ui.label(egui::RichText::new(*what).size(11.5).color(Color32::from_gray(190)));
+                                ui.add_space(3.0);
+                            }
+                            ui.add_space(4.0);
+                            ui.label("Don't put -Dlss, -SeriesS or -FrameGen here: pick a profile with them instead (a second one stops the game from starting).");
+                        });
+                }
+                ctx.data_mut(|d| d.insert_temp(help_id, open));
                 if changed {
                     self.cfg.save();
                 }

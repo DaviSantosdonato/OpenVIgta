@@ -171,8 +171,10 @@ $settings = @{
     VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = $pipelineWorkers; VICTORY_PIPELINE_SLOW = '0'
     # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
     VICTORY_SLOT_EVICT = '1'
-    # Textures no shader read lately go too (needs the marks, set below): ~1 GB back on 8 GB cards
-    VICTORY_SAMPLED_EVICT = '1'
+    # Off since v0.5 (textures came back within 2 s and flickered). Instead: textures without room go to the
+    # PC's memory, waiting slots show a tiny copy of their own texture (from Darner), waiting leaves are cut away
+    VICTORY_SAMPLED_EVICT = '0'
+    VICTORY_TEX_PARK = '1'; VICTORY_NO_NEUTRAL = '2'; VICTORY_NEUTRAL_ALPHA = '0'; VICTORY_KEEP_SHOWN = '2'
     VICTORY_ALLOCATOR_TRIM = '1'
     VICTORY_BUDGET_PACK = '1'
 }

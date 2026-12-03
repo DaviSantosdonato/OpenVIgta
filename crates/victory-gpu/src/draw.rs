@@ -4240,10 +4240,12 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room(memory);
-        if !room {
+        // (With the texture park, room while the PC's shared memory has it:
+        // what the card has no room for is made there, `resource::park_on`.)
+        if !crate::resource::room(memory) {
             request_idle_reclaim();
         }
+        let mut room = crate::resource::room_or_park(memory);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -4998,7 +5000,7 @@ impl State {
                 // The next first-upload check and its window use this same budget sample.
                 (memory, room) = rest(6, || {
                     let current = crate::host::host().and_then(|h| h.video_memory());
-                    (current, crate::resource::room(current))
+                    (current, crate::resource::room_or_park(current))
                 });
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);

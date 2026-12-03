@@ -481,6 +481,14 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
+/// The gray stand-in's alpha (`VICTORY_NEUTRAL_ALPHA`, default 128).
+fn neutral_alpha() -> u8 {
+    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0x80)
+    })
+}
+
 /// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
@@ -503,6 +511,12 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     // waited for before what it names goes.
     unsafe {
         std::ptr::write_bytes(data, 0x80, 256);
+        // The texel's alpha: `VICTORY_NEUTRAL_ALPHA` (0 to 255, default 128).
+        // At 128 an alpha-tested leaf card whose texture is still waiting for
+        // room keeps its whole quad: trees drawn as grey "paper" squares, lit
+        // white (8 GB cards, 2026-12-03). At 0 such a card is cut away until
+        // its texture comes.
+        data.add(3).write(neutral_alpha());
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -574,6 +588,13 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
 /// that kind); else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    // `VICTORY_NO_NEUTRAL=2`: a tiny copy of the slot's own texture first
+    // (its colors, not gray), the gray stand-in where none can be made.
+    if super::noneutral::on()
+        && let Ok(tiny) = super::noneutral::tiny_view(view, at)
+    {
+        return Some(tiny);
+    }
     const TEXTURE1D: u32 = 2;
     const TEXTURE1D_ARRAY: u32 = 3;
     const TEXTURE2D: u32 = 4;

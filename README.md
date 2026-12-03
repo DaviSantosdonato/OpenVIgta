@@ -29,6 +29,17 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV): post your specs, fps and 
 
 ## What's new
 
+**v0.5 (2026-12-03)**
+- **Real textures on 8 GB cards:** a texture still waiting for room on the card shows a tiny copy of itself
+  (its own colors) instead of grey. No more white ground, black roofs and cars, or ashen skin.
+  From [Darner](https://codefloe.com/TrustNo1/Darner) by TrustNo1.
+- **Textures without room go to the PC's memory** instead of waiting, so they load sooner.
+- **No more flicker:** textures are no longer unloaded and reloaded every few seconds.
+- Trees no longer show grey "paper" squares while their leaves load.
+- A crash in some shops (Series S) is gone.
+- Launcher: a **HELP** button next to Launch arguments lists the common switches, each with an ADD button.
+- Measured on an RTX 5060 Ti 8 GB, Series S, DLSS Quality, frame gen: 17-20 fps (35-39 with frame gen).
+
 **v0.4-test (2026-12-03)**
 - No more GPU crash after about 6 minutes (a compute pass read a slot that was never filled and hung the card).
 - Unused textures leave video memory: about 1 GB back on 8 GB cards. The world is no longer white or grey, and
@@ -148,8 +159,10 @@ More cards wanted: post yours on the Discord with the COPY LOG report.
 - 25,984 of 25,985 shaders translate. The one left is only preloaded, never used in play
   ([why](docs/PLAN.md)).
 - **White textures on 8 GB cards:** `VICTORY_LEVELS_ON_DEMAND=0` (the launcher sets it).
-- **Grass and trees may flicker in free roam** as unloaded textures come back (v0.4). `VICTORY_SAMPLED_EVICT=0`
-  in `-More` turns the unloading off; please report it.
+- **Ray tracing indoors on 8 GB cards:** inside some shops the light turns white and grainy with RT on. RT off
+  (F1) looks right there. Being worked on.
+- **Textures take a few seconds to load** after a long move on 8 GB cards: a blurry or flat-colored sign or
+  truck fills in by itself.
 
 ## Settings by hand
 
@@ -217,7 +230,8 @@ A tree of other people's work with a little on top; the history is kept.
 | **ReVIctory** | geometry shader translation |
 | **[cool_fox](https://github.com/whiteh4cker-tr/cool_fox)** by whiteh4cker-tr | sRGB views that keep their colors |
 | **[foxhound-AMD](https://github.com/LaVolpeDiPippo/foxhound-AMD)** by LaVolpeDiPippo | smaller read buffers, file-read memory accounting |
-| **LNX (this fork)** | memory resident at creation (no 8 GB stalls), the preload finishing before the game, 8 GB texture settings, unused textures out of video memory, the 6-minute GPU hang fix, the LNX-VI launcher |
+| **[Darner](https://codefloe.com/TrustNo1/Darner)** by TrustNo1 (and DonatelloCANNCAN) | tiny real stand-ins for waiting textures, the small-card budget (off by default) |
+| **LNX (this fork)** | memory resident at creation (no 8 GB stalls), the preload finishing before the game, 8 GB texture settings, unused textures out of video memory, the 6-minute GPU hang fix, textures parked in the PC's memory, the LNX-VI launcher |
 
 NVIDIA Streamline, DLSS and Reflex belong to NVIDIA and are loaded at run time from files you fetch. FSR
 belongs to AMD. Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 const NO_WINDOW: u32 = 0x0800_0000;
 const REPO: &str = "Linox-IDK/LNX-victory";
 /// The release this launcher ships in. Set when a release is made.
-pub const RELEASE: &str = "v0.4-test";
+pub const RELEASE: &str = "v0.5";
 
 #[derive(Clone, Default)]
 pub struct State {
