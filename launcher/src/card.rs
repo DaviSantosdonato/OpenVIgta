@@ -32,6 +32,21 @@ pub fn detect() -> Option<Card> {
         Some(Card { name: f.first()?.to_string(), vram_mb: f.get(1)?.parse().ok()?, driver: f.get(2).unwrap_or(&"").to_string() })
     })
     .clone()
+    .or_else(other)
+}
+
+/// Any other card (AMD, Intel, or NVIDIA without nvidia-smi): the display adapter with the most memory of its
+/// own, from the driver's registry keys (Win32_VideoController stops counting at 4 GB).
+fn other() -> Option<Card> {
+    static CARD: std::sync::OnceLock<Option<Card>> = std::sync::OnceLock::new();
+    CARD.get_or_init(|| {
+        let ps = r#"Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | Where-Object { $_.'HardwareInformation.qwMemorySize' } | Sort-Object { -[int64]$_.'HardwareInformation.qwMemorySize' } | Select-Object -First 1 | ForEach-Object { '{0}|{1}|{2}' -f $_.DriverDesc, [int64]($_.'HardwareInformation.qwMemorySize' / 1MB), $_.DriverVersion }"#;
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).creation_flags(NO_WINDOW).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let f: Vec<&str> = text.lines().next()?.split('|').map(str::trim).collect();
+        Some(Card { name: f.first().filter(|n| !n.is_empty())?.to_string(), vram_mb: f.get(1)?.parse().ok()?, driver: f.get(2).unwrap_or(&"").to_string() })
+    })
+    .clone()
 }
 
 /// Settings for one card: script arguments and a line for the player.
@@ -43,6 +58,8 @@ pub struct Preset {
     pub args: String,
     /// one or two short sentences, shown under PLAY
     pub note: String,
+    /// AMD FSR does the upscaling (a card without DLSS): AMD's files are needed, not NVIDIA's
+    pub fsr: bool,
 }
 
 /// The look fixes every card gets: textures the title fills read right, water light, no residency stalls,
@@ -131,8 +148,7 @@ pub fn ram_gb() -> Option<f32> {
     })
 }
 
-/// The settings picked for this card and this PC's RAM. None for a card that is not an RTX 20 to 50 (older
-/// series come later).
+/// The settings picked for this card and this PC's RAM: DLSS on an RTX 20 to 50, AMD FSR on any other.
 pub fn preset(card: &Card) -> Option<Preset> {
     preset_with_ram(card, ram_gb())
 }
@@ -140,7 +156,7 @@ pub fn preset(card: &Card) -> Option<Preset> {
 /// [`preset`] with the RAM given (None: unknown, treated as enough).
 fn preset_with_ram(card: &Card, ram: Option<f32>) -> Option<Preset> {
     let low_ram = ram.is_some_and(|gb| gb < LOW_RAM_GB);
-    let (series, model, ti, sup, laptop) = parse(&card.name)?;
+    let Some((series, model, ti, sup, laptop)) = parse(&card.name) else { return Some(fsr_preset(card)) };
     let gb = card.vram_mb as f32 / 1024.0;
     let mut s = speed(series, model, ti, sup);
     if laptop {
@@ -198,7 +214,29 @@ fn preset_with_ram(card: &Card, ram: Option<f32>) -> Option<Preset> {
         note.push_str("No frame generation on RTX 20/30. ");
     }
     note.push_str("First start makes every shader: it can take a while.");
-    Some(Preset { label, args, note })
+    Some(Preset { label, args, note, fsr: false })
+}
+
+/// A card without DLSS (GTX, Radeon, Arc): AMD's PC FidelityFX upscaler takes the title's upscalings
+/// (FSR 4 on RX 9000, FSR 3.1 elsewhere), Series S, no ray tracing (tuned for RTX cores only).
+fn fsr_preset(card: &Card) -> Preset {
+    let gb = card.vram_mb as f32 / 1024.0;
+    let mode = if gb >= 11.5 { "balanced" } else { "performance" };
+    let args = format!("-SeriesS -FgType fsr4 -Dlss {mode} -Preload -More {LOOK}");
+    let nice = if mode == "balanced" { "Balanced" } else { "Performance" };
+    let label = format!("Auto for {}: Series S, AMD FSR {nice}, RT off", short_name(&card.name));
+    let note = "No DLSS on this card: AMD FSR does the upscaling (AMD's files, once). Ray tracing is off. First start makes every shader: it can take a while."
+        .to_string();
+    Preset { label, args, note, fsr: true }
+}
+
+/// AMD's FSR upscaler where play-nvidia.ps1 looks for it: VICTORY_FIDELITYFX_DIR, the release folder's amd-sdk,
+/// or victory.exe's own folder under %LOCALAPPDATA%.
+pub fn has_fsr_files(root: &Path) -> bool {
+    let fx = |d: PathBuf| d.join("amd_fidelityfx_upscaler_dx12.dll").exists();
+    std::env::var_os("VICTORY_FIDELITYFX_DIR").is_some_and(|d| fx(PathBuf::from(d)))
+        || fx(root.join(r"amd-sdk\FidelityFX\bin"))
+        || fx(victory_home().join("amd-fidelityfx"))
 }
 
 fn short_name(name: &str) -> String {
@@ -379,7 +417,9 @@ mod tests {
         assert!(preset_with_ram(&card("NVIDIA GeForce RTX 2060", 6), None).unwrap().args.contains("ultraperformance"));
         assert!(!preset_with_ram(&card("NVIDIA GeForce RTX 2060", 6), None).unwrap().args.contains("BVH_BUILDER"));
         assert!(preset_with_ram(&card("NVIDIA GeForce RTX 4090", 24), None).unwrap().args.starts_with("-Dlss"));
-        assert!(preset_with_ram(&card("NVIDIA GeForce GTX 1080", 8), None).is_none());
+        let gtx = preset_with_ram(&card("NVIDIA GeForce GTX 1080", 8), None).unwrap();
+        assert!(gtx.fsr && gtx.args.contains("-FgType fsr4") && !gtx.args.contains("BVH_BUILDER"));
+        assert!(preset_with_ram(&card("AMD Radeon RX 6800 XT", 16), None).unwrap().args.contains("-Dlss balanced"));
     }
 
     #[test]

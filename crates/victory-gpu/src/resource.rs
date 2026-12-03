@@ -691,8 +691,18 @@ pub(crate) fn family(format: u32) -> u32 {
     }
 }
 
-/// sRGB formats and their linear twins.
-pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
+/// sRGB formats and their linear twins: R8G8B8A8, B8G8R8A8 and B8G8R8X8,
+/// then BC1, BC2, BC3 and BC7 (the BC pairs from whiteh4cker-tr/cool_fox
+/// 1242cf2a8, GPL-3.0-or-later).
+pub(crate) const SRGB: [(u32, u32); 7] = [
+    (29, 28),
+    (91, 87),
+    (93, 88),
+    (72, 71),
+    (75, 74),
+    (78, 77),
+    (99, 98),
+];
 
 /// Views made in another format than their typed host texture's, since the
 /// start ([`note_cast`]).
@@ -2541,6 +2551,26 @@ fn counted_use(used: u64, free_in_blocks: u64, kept: u64) -> u64 {
 /// `VICTORY_ROOM_REAL` says there is no room ([`room`]).
 #[cfg(any(windows, test))]
 const REAL_MARGIN: u64 = 256 << 20;
+/// [`REAL_MARGIN`] on cards with a budget of 9 GiB or less (8 GB cards), so
+/// the system does not move resources in use to the PC's memory before
+/// eviction catches up; `VICTORY_REAL_MARGIN_MB` sets it (64-2048).
+/// Ported from `KingDemion/foxhound-tests` 954429195 (upstream foxhound PR #458, GPL-3.0-or-later).
+#[cfg(any(windows, test))]
+const SMALL_CARD_REAL_MARGIN: u64 = 384 << 20;
+
+#[cfg(any(windows, test))]
+fn real_margin_for(budget: u64) -> u64 {
+    if budget > 0 && budget <= 9 << 30 { SMALL_CARD_REAL_MARGIN } else { REAL_MARGIN }
+}
+
+#[cfg(any(windows, test))]
+fn real_margin(budget: u64) -> u64 {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("VICTORY_REAL_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.clamp(64, 2048) << 20)
+    });
+    asked.unwrap_or_else(|| real_margin_for(budget))
+}
 
 /// Since the start: askings of [`room`] that found room by the free space in
 /// texture blocks alone, with the card's memory in use at its budget.
@@ -2555,7 +2585,7 @@ static ROOM_REAL: [std::sync::atomic::AtomicU64; 1] =
 /// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
 #[cfg(any(windows, test))]
 fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
-    credited && used >= budget.saturating_sub(REAL_MARGIN)
+    credited && used >= budget.saturating_sub(real_margin(budget))
 }
 
 /// Applies the `VICTORY_ROOM_REAL` guard decision when `guard_on` is enabled.

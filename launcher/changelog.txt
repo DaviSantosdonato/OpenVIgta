@@ -1,4 +1,11 @@
 # LNX-VI update log, newest first. "## date | tag | title", then "- " lines.
+## 2026-12-03 | v0.4-test | Stable on 8 GB, true colors, AMD FSR
+- No more GPU crash after about 6 minutes (a compute pass read a slot that was never filled and hung the card)
+- Unused textures leave video memory: about 1 GB back on 8 GB cards, the world is no longer white or grey, higher fps
+- Skin and colors are right (skin rendered pale/white before)
+- No more green speckles on clothes and cars (texture memory reuse off)
+- Cards without DLSS (GTX, Radeon, Arc): AMD FSR upscaling, with a GET FSR FILES button
+- Less RAM used by file reads
 ## 2026-12-02 | v0.3-test | Faster loading
 - Shader cache packed into one file: no more opening 130,000 small files (first start packs it once, a few minutes)
 - Windows search keeps pointing at your LNX-VI, not at another copy you opened once

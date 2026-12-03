@@ -82,6 +82,8 @@ fn portable_profiles() -> Vec<Profile> {
     ] {
         out.push(p(n, &format!("{a} {more}")));
     }
+    // Cards without DLSS (GTX, Radeon, Arc): AMD FSR upscaling, no ray tracing.
+    out.push(p("Series S, AMD FSR Performance, no RT (cards without DLSS)", &format!("-SeriesS -FgType fsr4 -Dlss performance -Preload -More {}", card::LOOK)));
     out
 }
 
@@ -1145,7 +1147,19 @@ impl eframe::App for App {
                     hy += 62.0;
                 } else if portable {
                     let root = settings::portable().map(Path::to_path_buf).unwrap_or_default();
-                    if !card::has_dlss_files(&root) && root.join("Get-NVIDIA-DLSS.cmd").exists() {
+                    let fsr = self.profiles.get(self.chosen).is_some_and(|p| p.args.contains("-FgType fsr4"));
+                    if fsr && !card::has_fsr_files(&root) && root.join("Get-AMD-FSR.cmd").exists() {
+                        hy += wrapped(ui, egui::pos2(x + 2.0, hy), "Step 2: AMD FSR needs AMD's files (about 90 MB, from AMD's GitHub, once).", bold(11.5), ORANGE);
+                        let db = egui::Rect::from_min_size(egui::pos2(x, hy), Vec2::new(205.0, 50.0));
+                        if ui.scope_builder(egui::UiBuilder::new().max_rect(db), |ui| pill_sized(ui, "GET FSR FILES", 12.0, true, 205.0)).inner.clicked() {
+                            let r = Command::new("cmd.exe").args(["/c", "Get-AMD-FSR.cmd"]).current_dir(&root).creation_flags(CREATE_NEW_CONSOLE).spawn();
+                            self.status = match r {
+                                Ok(_) => "Getting AMD's files in the black window. When it says done, press PLAY.".into(),
+                                Err(e) => format!("Could not start Get-AMD-FSR.cmd: {e}"),
+                            };
+                        }
+                        hy += 62.0;
+                    } else if !fsr && !card::has_dlss_files(&root) && root.join("Get-NVIDIA-DLSS.cmd").exists() {
                         hy += wrapped(ui, egui::pos2(x + 2.0, hy), "Step 2: DLSS and frame gen need NVIDIA's files (about 70 MB, from NVIDIA, once).", bold(11.5), ORANGE);
                         let db = egui::Rect::from_min_size(egui::pos2(x, hy), Vec2::new(205.0, 50.0));
                         if ui.scope_builder(egui::UiBuilder::new().max_rect(db), |ui| pill_sized(ui, "GET DLSS FILES", 12.0, true, 205.0)).inner.clicked() {
@@ -1162,7 +1176,7 @@ impl eframe::App for App {
                             hy += wrapped(ui, egui::pos2(x + 2.0, hy), n, FontId::proportional(11.0), ink);
                         }
                         (None, _) => {
-                            hy += wrapped(ui, egui::pos2(x + 2.0, hy), "No RTX 20-50 card found: settings for it come later. These profiles may not run.", FontId::proportional(11.0), ORANGE);
+                            hy += wrapped(ui, egui::pos2(x + 2.0, hy), "No graphics card found: pick a profile by hand. It may not run.", FontId::proportional(11.0), ORANGE);
                         }
                         _ => {}
                     }

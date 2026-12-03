@@ -1643,6 +1643,8 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 /// at their time and at their bytes.
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Slots a dispatch picked by index made at the dispatch (`State::make_indexed_slots`).
+static MADE_AT_DISPATCH: AtomicU64 = AtomicU64::new(0);
 /// What [`DROPPED`] was at the last [`take_dropped`].
 static DROPPED_TAKEN: AtomicU64 = AtomicU64::new(0);
 
@@ -5103,6 +5105,7 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
+        self.make_indexed_slots(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -5162,6 +5165,49 @@ impl State {
             self.host_roots[1] = 0;
         }
         self.finish_depth_writes(list);
+    }
+
+    /// Makes now the host slots a dispatch picks by index (a root constant
+    /// naming a slot of the bound view heap) that were never made: a record
+    /// the title wrote this frame waits for the heap's buffer-view pass, and
+    /// a dispatch before it read zeros. Compute `caa78b8ca62bc3d6` read its
+    /// constants through such a slot (heap 19584, null) and never ended: the
+    /// card was reset 4-7 minutes into the intro, every run (2026-12-03,
+    /// device-removed data). `VICTORY_DISPATCH_MAKE_SLOTS=0`: as before.
+    fn make_indexed_slots(&self, p: &HostPipeline) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_DISPATCH_MAKE_SLOTS").is_none_or(|v| v != "0")) {
+            return;
+        }
+        if self.heaps[0] == 0 {
+            return;
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(host) = heap.host() else { return };
+        for stage in &p.stages {
+            for u in &stage.translated().host.user_data {
+                if u.root != RootType::Constants {
+                    continue;
+                }
+                let index = self.user_value(true, u.slot, u.root, u.dword);
+                if host.slot_unmade(index)
+                    && let Some(handle) = heap.handle(index)
+                {
+                    let n = MADE_AT_DISPATCH.fetch_add(1, Ordering::Relaxed) + 1;
+                    let view = host.mirror(index, handle, true);
+                    if n.is_power_of_two() {
+                        tracing::info!(
+                            index,
+                            shader = %stage.shader.hash,
+                            made = !host.slot_unmade(index),
+                            title_view = view.is_some(),
+                            count = n,
+                            "a slot a dispatch picks by index made at the dispatch"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first

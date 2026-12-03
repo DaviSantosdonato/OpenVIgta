@@ -805,12 +805,33 @@ thread_local! {
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let keep = read_keep();
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let out = f(&mut read[..size]);
+        // A one-off large read does not stay held by this thread for the
+        // rest of the run.
+        if read.capacity() > keep {
+            *read = Vec::new();
+        }
+        out
+    })
+}
+
+/// The most bytes a thread's read buffer keeps between reads
+/// (`VICTORY_READ_KEEP_MB`; unset, 32 MiB, 16 MiB on a PC with limited
+/// RAM). Ported from `LaVolpeDiPippo/foxhound-AMD` 0f2704009 (GPL-3.0-or-later).
+fn read_keep() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_READ_KEEP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(if crate::residency::limited_host_ram() { 16 } else { 32 })
+            .saturating_mul(1 << 20)
     })
 }
 

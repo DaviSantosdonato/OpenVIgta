@@ -5975,6 +5975,12 @@ impl HostHeap {
         out
     }
 
+    /// Whether title slot `index` lies in this heap and its host slot was
+    /// never made (shows nothing: a shader reads zeros through it).
+    pub(crate) fn slot_unmade(&self, index: u32) -> bool {
+        index < self.count && self.made.get(index) == Some(0)
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -7063,6 +7069,13 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Whether an sRGB shader view of a linear texture keeps its sRGB format
+/// (`VICTORY_SRGB_VIEWS=0`: forced to the texture's, as before).
+fn srgb_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SRGB_VIEWS").is_none_or(|v| v != "0"))
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -7110,6 +7123,20 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if family(view) != family(own) {
         once!(view, own, "view format of another family");
         return false;
+    }
+    // An sRGB shader view of a linear texture keeps its sRGB format when the
+    // host casts typed formats: forced to the linear format, the albedo was
+    // read without its sRGB decode (pale skin, pastel colours; BC7 98 seen
+    // as 99). Only this direction: a linear view of an sRGB texture keeps
+    // its sRGB read, which the lighting expects (whiteh4cker-tr/cool_fox
+    // ee9605e42, GPL-3.0-or-later).
+    if !unordered
+        && !typeless
+        && crate::resource::SRGB.iter().any(|&(s, l)| s == view && l == own)
+        && crate::resource::casting_support().0
+        && srgb_views()
+    {
+        return true;
     }
     if let Some(format) = format
         && !typeless
@@ -7431,6 +7458,19 @@ fn make_twinned(
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);
+            // A typeless unordered-access view is invalid: a compute pass
+            // that bakes a texture through one writes nothing (the sun's
+            // colour table: a black sun). The title's own format first, else
+            // the typed one after it; only true typeless formats. Ported from
+            // `whiteh4cker-tr/cool_fox` 45474d9ee (GPL-3.0-or-later).
+            if let Some(d) = desc.as_mut() {
+                use crate::resource::family;
+                let v = d.Format.0 as u32;
+                let depth = crate::resource::DEPTH_FORMATS.iter().any(|&(typed, _)| family(v) == family(typed));
+                if v != 0 && !depth && family(v) == v && family(v + 1) == v {
+                    d.Format.0 = crate::resource::view_format(resource).unwrap_or(v + 1) as i32;
+                }
+            }
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)

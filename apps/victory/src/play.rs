@@ -83,7 +83,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
-    ("VICTORY_TEXTURE_POOL", "1"),
+    // Off (2026-12-03): textures in reused block memory showed old data (green
+    // speckles on cloth, cars) and 4 of 5 intro runs lost the device by 7 min;
+    // off, none did, and the card held less (6.0 GB of 7.0, RTX 5060 Ti 8 GB).
+    ("VICTORY_TEXTURE_POOL", "0"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     ("VICTORY_TEXTURE_CATCHUP", "1"),
@@ -132,8 +135,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
-    // Off (2026-11-28): textures it let go flickered on foliage in play.
-    ("VICTORY_SAMPLED_EVICT", "0"),
+    // On again (2026-12-03): with it off, ~1 GB of textures no shader read sat on an
+    // 8 GB card (VRAM over budget, white world). The freezes it had are fixed (slot
+    // try_lock; slots a dispatch picks by index are made at the dispatch). Off
+    // 2026-11-28 for foliage flicker in play: watch for that.
+    ("VICTORY_SAMPLED_EVICT", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // The set the 2026-11-30 native 1440p route benches ran with (route2,

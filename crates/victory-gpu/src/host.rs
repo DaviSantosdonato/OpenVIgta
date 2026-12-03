@@ -200,9 +200,12 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     }
     let step = budget / 100;
     let aim = line.saturating_sub(5 * step);
+    // Short idle times start below 98 % of the budget even when `line` is
+    // near it (8 GB cards; foxhound PR #458, GPL-3.0-or-later).
+    let short_at = line.saturating_add(5 * step).min(budget.saturating_sub(2 * step));
     if used < line.saturating_sub(2 * step) {
         (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
+    } else if used < short_at {
         (IDLE_MS, used.saturating_sub(aim))
     } else {
         (SHORT_MS, used.saturating_sub(aim))

@@ -116,6 +116,9 @@ fn host_spares(texture_limit: usize, pressure: bool, host_low: bool, critical: b
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
+        // 92 % of the budget or more: no empty texture blocks kept, so their
+        // memory goes back at once (foxhound PR #458, GPL-3.0-or-later).
+        Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 92 => 0,
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(),
         _ => SPARE,
     }
@@ -159,9 +162,12 @@ fn now() -> u64 {
     crate::host::now_ms()
 }
 
+/// Whether textures are cut from reused blocks (`VICTORY_TEXTURE_POOL=1`;
+/// off by default since 2026-12-03: old block data showed through as green
+/// speckles and the intro lost the device; committed textures did neither).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_some_and(|v| v == "1"))
 }
 
 const DEFAULT_RIPE_BLOCKS: usize = 12;

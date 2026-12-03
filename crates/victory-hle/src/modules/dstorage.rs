@@ -1725,13 +1725,22 @@ impl Lane {
 /// Staging bytes a request holds while it runs: what it buffers between
 /// the file and the destination. Raw reads go straight to their
 /// destination, memory sources need none (as on the console).
+///
+/// Every buffer counted (ported from `LaVolpeDiPippo/foxhound-AMD`
+/// 5596eca73, GPL-3.0-or-later): the file's bytes of a compressed read, and
+/// the bounce buffer of writes to pages (the source's size raw, the
+/// destination's decoded), from memory sources too.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
+    let options = request.options;
+    let compressed = options & (ZLIB | BCPACK) != 0;
+    let mut bytes = 0u64;
+    if options & MEMORY_SOURCE == 0 && compressed {
+        bytes += u64::from(request.source_size);
     }
+    if options & PAGE_DESTINATION != 0 {
+        bytes += u64::from(if compressed { request.destination_size } else { request.source_size });
+    }
+    bytes
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
