@@ -165,9 +165,13 @@ fn now() -> u64 {
 /// Whether textures are cut from reused blocks (`VICTORY_TEXTURE_POOL=1`;
 /// off by default since 2026-12-03: old block data showed through as green
 /// speckles and the intro lost the device; committed textures did neither).
+/// Unit tests keep testing the pool: there it is on unless set to `0`.
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_TEXTURE_POOL") {
+        Some(v) => v == "1",
+        None => cfg!(test),
+    })
 }
 
 const DEFAULT_RIPE_BLOCKS: usize = 12;
