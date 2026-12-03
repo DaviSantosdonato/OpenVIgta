@@ -29,6 +29,9 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV): post your specs, fps and 
 
 ## What's new
 
+**Update (2026-12-03):** NVIDIA driver **617.42** is the recommended one: the 621.xx drivers stutter. See
+*Requirements*.
+
 **v0.5 (2026-12-03)**
 - **Real textures on 8 GB cards:** a texture still waiting for room on the card shows a tiny copy of itself
   (its own colors) instead of grey. No more white ground, black roofs and cars, or ashen skin.
@@ -60,8 +63,13 @@ Older versions: [Releases](https://github.com/Linox-IDK/LNX-victory/releases) an
 | CPU | 6 cores, 12 threads (Ryzen 5 3600, Core i5-10400) | 8 cores (Ryzen 7 7800X3D, Core i7-12700) |
 | RAM | 16 GB | 32 GB |
 | Storage | **SSD with at least 250 GB free** | **NVMe SSD with at least 250 GB free** |
-| Other | recent NVIDIA driver, VC++ x64 runtime | the card in a full PCIe x16 slot, Resizable BAR on |
+| Other | NVIDIA driver **617.42** (see below), VC++ x64 runtime | the card in a full PCIe x16 slot, Resizable BAR on |
 
+- **NVIDIA driver: use 617.42** (Game Ready, October 6, 2026). The 621.xx drivers (621.01 to 621.47) are
+  reported to bring stutter, DPC latency spikes and flicker in dark scenes in DirectX 12. **If the game lags
+  or stutters, install 617.42 first:** nvidia.com > Drivers > your card > scroll down to 617.42 > Custom
+  (Advanced) > *Perform a clean installation*. The first start after a driver change is slow (shaders are
+  built again, once).
 - **Storage:** the game is about 210 GB. The port's shader cache takes about 6 GB more, and NVIDIA's
   shader cache up to 16 GB. A hard drive is too slow: the game streams constantly.
 - **RAM:** the game commits a lot of memory (27-32 GB in the 4K tests). Leave the Windows page file on
