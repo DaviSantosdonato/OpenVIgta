@@ -32,6 +32,10 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV): post your specs, fps and 
 **Update (2026-12-03):** NVIDIA driver **617.42** is the recommended one: the 621.xx drivers stutter. See
 *Requirements*.
 
+**Update (2026-12-04):** ray tracing indoors is no longer washed out white. Rays passed through walls
+seen from behind and picked up sky light; now every face stops a ray. Shops are still grainy with
+ray tracing on (known issue); turn it off for a clean look indoors.
+
 **v0.5 (2026-12-03)**
 - **Real textures on 8 GB cards:** a texture still waiting for room on the card shows a tiny copy of itself
   (its own colors) instead of grey. No more white ground, black roofs and cars, or ashen skin.

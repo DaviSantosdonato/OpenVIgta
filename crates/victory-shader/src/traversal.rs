@@ -310,7 +310,7 @@ pub fn translation_key(shader: &str) -> Option<Vec<u8>> {
     let headers: Vec<String> = KNOWN.iter().filter(|k| k.shader == shader && !skipped(k)).map(|k| format!("{:#x}", k.header)).collect();
     let mode = native_trace_mode();
     (mode != 0 && !headers.is_empty())
-        .then(|| format!("native trace {mode} flags {:?} regions {} v13 culling", flag_override(), headers.join(",")).into_bytes())
+        .then(|| format!("native trace {mode} flags {:?} regions {} v13 culling{}", flag_override(), headers.join(","), if no_cull() { " none" } else { "" }).into_bytes())
 }
 
 thread_local! {
@@ -364,6 +364,15 @@ pub(crate) fn replaced(p: &Program) -> Option<Program> {
         }
     }
     out
+}
+
+/// No ray culls back faces, whatever the console's walk does: with the culling
+/// the console's walks ask for, rays inside rooms passed through the walls and
+/// took the sky's light (shops white and grainy). `VICTORY_RT_NATIVE_NO_CULL=0`
+/// culls as the console does.
+fn no_cull() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_NO_CULL").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `VICTORY_RT_NATIVE_FLAGS`: the flags of every replaced region's ray
@@ -462,7 +471,7 @@ fn replace(p: &Program, spec: &Spec, id: u32) -> Result<(Program, String), Strin
     // (the console's walks cull back faces where the instance does not
     // say otherwise: `RAY_FLAG_CULL_BACK_FACING_TRIANGLES`, which DXR
     // applies per instance the same way)
-    let flags = if culls_back(p, r) { flags | CULL_BACK } else { flags };
+    let flags = if culls_back(p, r) && !no_cull() { flags | CULL_BACK } else { flags };
     let query = Query { id, flags: flag_override().unwrap_or(flags) };
     // Without the console's walk: its read of the structure's root before
     // the region (`s_load_dword` of the descriptor's base << 8 | 48), which
