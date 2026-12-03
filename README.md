@@ -15,7 +15,8 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV): post your specs, fps and 
 1. Download the newest zip from [Releases](https://github.com/Linox-IDK/LNX-victory/releases) and unzip it
    anywhere (keep the folder as it is).
 2. Open **`LNX-VI.exe`** and pick your game folder (the one with `game_scarlett_master.exe`). It asks once.
-3. Press **GET DLSS FILES** once (NVIDIA's files, about 70 MB). Windows 10 only: also run `Get-D3D12.cmd` once.
+3. Press **GET DLSS FILES** once (NVIDIA's files, about 70 MB), or on a card without DLSS **GET FSR FILES**
+   (AMD's files, about 90 MB). Windows 10 only: also run `Get-D3D12.cmd` once.
 4. Press **PLAY**. The first profile is picked for your card: ray tracing, DLSS mode and frame generation.
 5. The first start builds every shader and pipeline before the game opens (long, once).
 
@@ -25,6 +26,19 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV): post your specs, fps and 
 | Freezes when you reach new places | Type `-WarmAll` in SETTINGS > Launch arguments, press PLAY once (about 20 min, it warms everything and exits), then remove it. |
 | A new version is out | SETTINGS > the game > **UPDATE**: it downloads and restarts the launcher. |
 | In game | **F1** opens the settings menu. |
+
+## What's new
+
+**v0.4-test (2026-12-03)**
+- No more GPU crash after about 6 minutes (a compute pass read a slot that was never filled and hung the card).
+- Unused textures leave video memory: about 1 GB back on 8 GB cards. The world is no longer white or grey, and
+  fps is higher (15-27 in the intro on an RTX 5060 Ti 8 GB, was 8-14).
+- Skin and colors are right (skin rendered pale or white before).
+- No more green speckles on clothes and cars (texture memory reuse is off).
+- Cards without DLSS (GTX, Radeon, Arc): AMD FSR upscaling, picked by the launcher.
+- Less RAM used by file reads.
+
+Older versions: [Releases](https://github.com/Linox-IDK/LNX-victory/releases) and `launcher/changelog.txt`.
 
 ## Requirements
 
@@ -43,8 +57,8 @@ Discord: [LNX-Victory](https://discord.gg/fgyJvAacxV): post your specs, fps and 
   automatic.
 - **Frame generation** needs an RTX 40 or 50 and hardware-accelerated GPU scheduling on (Windows settings >
   Display > Graphics). RTX 20/30 can use AMD's FSR frame generation instead (F1 menu).
-- **AMD and Intel cards:** AMD runs, but is not tuned or tested. Intel is not supported. GTX cards have no
-  ray tracing cores and are not supported yet.
+- **Cards without DLSS (GTX, Radeon, Arc):** the launcher picks AMD FSR upscaling, Series S, no ray tracing.
+  Not tuned or measured yet: reports welcome.
 
 ## Benchmarks
 
@@ -134,6 +148,8 @@ More cards wanted: post yours on the Discord with the COPY LOG report.
 - 25,984 of 25,985 shaders translate. The one left is only preloaded, never used in play
   ([why](docs/PLAN.md)).
 - **White textures on 8 GB cards:** `VICTORY_LEVELS_ON_DEMAND=0` (the launcher sets it).
+- **Grass and trees may flicker in free roam** as unloaded textures come back (v0.4). `VICTORY_SAMPLED_EVICT=0`
+  in `-More` turns the unloading off; please report it.
 
 ## Settings by hand
 
@@ -199,7 +215,9 @@ A tree of other people's work with a little on top; the history is kept.
 | **fxceless** | the console's ray tracing on by default, water light, builder fixes |
 | **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by readmet3xt-lab (and avatarmanz, codec-d/cool_fox, DexNom, Belobug, Zettrox, VItoriaBr) | exact NVIDIA max/min/med3, faster lighting, particle emitters |
 | **ReVIctory** | geometry shader translation |
-| **LNX (this fork)** | memory resident at creation (no 8 GB stalls), the preload finishing before the game, 8 GB texture settings, the LNX-VI launcher |
+| **[cool_fox](https://github.com/whiteh4cker-tr/cool_fox)** by whiteh4cker-tr | sRGB views that keep their colors |
+| **[foxhound-AMD](https://github.com/LaVolpeDiPippo/foxhound-AMD)** by LaVolpeDiPippo | smaller read buffers, file-read memory accounting |
+| **LNX (this fork)** | memory resident at creation (no 8 GB stalls), the preload finishing before the game, 8 GB texture settings, unused textures out of video memory, the 6-minute GPU hang fix, the LNX-VI launcher |
 
 NVIDIA Streamline, DLSS and Reflex belong to NVIDIA and are loaded at run time from files you fetch. FSR
 belongs to AMD. Much of this fork's code was written with [Claude Code](https://claude.com/claude-code).
